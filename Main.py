@@ -1542,7 +1542,7 @@ def handle_hosting_state(user: dict, msg: str) -> str:
             "_Type numbers e.g. 1,3,4 or 5 for everything_"
         )
 
-    # ── STEP 5: Meal types → generate menu ────────────────────────────────────
+    # ── STEP 5: Meal types → ask menu preference ──────────────────────────────
     if step == 5:
         meal_map = {
             "1": "drinks_snacks", "2": "starter", "3": "main", "4": "dessert"
@@ -1556,17 +1556,91 @@ def handle_hosting_state(user: dict, msg: str) -> str:
             meal_types = ["main"]
 
         supabase.table("hosting_events").update({"meal_types": meal_types}).eq("id", event_id).execute()
-        update_user(user_id, {"hosting_step": None})  # flow complete
+        update_user(user_id, {"hosting_step": 6})
+        if sw:
+            return (
+                "6️⃣ *Una mpango wa menyu tayari?*\n\n"
+                "1️⃣ 🤖 Nipendekezee menyu kamili\n"
+                "2️⃣ 📝 Nina menyu yangu — nisaidie tu orodha ya ununuzi\n"
+                "3️⃣ 🔀 Nina baadhi ya vyakula — niongezee mengine\n"
+            )
+        return (
+            "6️⃣ *Do you already have a menu in mind?*\n\n"
+            "1️⃣ 🤖 Suggest a full menu for me\n"
+            "2️⃣ 📝 I have my menu — just help with the shopping list\n"
+            "3️⃣ 🔀 I have some dishes — suggest what to add\n"
+        )
 
-        # Fetch full event for generation
+    # ── STEP 6: Menu mode choice ───────────────────────────────────────────────
+    if step == 6:
+        ml = m.lower()
+        if m in ("1",) or re.search(r"suggest|nipendekezee|full menu|kamili", ml):
+            mode = "suggest"
+            supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
+            update_user(user_id, {"hosting_step": None})
+            try:
+                ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
+                event = ev_res.data
+            except Exception as e:
+                log.error(f"hosting fetch failed: {e}")
+                return ("😕 Hitilafu. Jaribu tena." if sw else "😕 Something went wrong. Try again!")
+            return generate_host_menu(user, event)
+
+        elif m in ("2",) or re.search(r"nina menyu|my menu|own menu|nisaidie.*orodha|shopping|already have", ml):
+            mode = "own"
+            supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
+            update_user(user_id, {"hosting_step": 7})
+            if sw:
+                return (
+                    "📝 *Nzuri! Niambie menyu yako.*\n\n"
+                    "Orodhesha vyakula unavyopanga kupika:\n"
+                    "_(mfano: Pilau, Kachumbari, Chicken wings, Cake ya chokoleti)_"
+                )
+            return (
+                "📝 *Great! Tell me your menu.*\n\n"
+                "List the dishes you're planning to make:\n"
+                "_(e.g. Pilau, Kachumbari, Chicken wings, Chocolate cake)_"
+            )
+
+        elif m in ("3",) or re.search(r"baadhi|some dishes|partial|niongezee|add more|help.*complete", ml):
+            mode = "partial"
+            supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
+            update_user(user_id, {"hosting_step": 7})
+            if sw:
+                return (
+                    "🔀 *Sawa! Niambie una nini tayari.*\n\n"
+                    "Niambie vyakula unavyovifahamu tayari:\n"
+                    "_(mfano: Nina pilau na kachumbari — ninahitaji starter na dessert)_"
+                )
+            return (
+                "🔀 *Sure! Tell me what you've already got.*\n\n"
+                "List the dishes you already have sorted:\n"
+                "_(e.g. I have pilau and kachumbari sorted — need a starter and dessert)_"
+            )
+
+        else:
+            if sw:
+                return "Chagua 1, 2 au 3:"
+            return "Please choose 1, 2 or 3:"
+
+    # ── STEP 7: User's dishes (own or partial) ─────────────────────────────────
+    if step == 7:
+        # Save whatever they typed as their dish list
+        supabase.table("hosting_events").update({"own_dishes": m}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": None})
+
         try:
             ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
             event = ev_res.data
         except Exception as e:
-            log.error(f"hosting_events fetch failed: {e}")
+            log.error(f"hosting fetch failed: {e}")
             return ("😕 Hitilafu. Jaribu tena." if sw else "😕 Something went wrong. Try again!")
 
-        return generate_host_menu(user, event)
+        mode = event.get("menu_mode", "own")
+        if mode == "own":
+            return generate_host_shopping_list_from_dishes(user, event)
+        else:  # partial
+            return generate_host_menu_completion(user, event)
 
     # Fallback — reset
     update_user(user_id, {"hosting_step": None, "hosting_event_id": None})
@@ -1728,6 +1802,253 @@ def format_host_menu(menu_data: dict, event: dict, user: dict, lang: str = "en")
             lines.append("⭐ *Get a fully scaled shopping list + cook-ahead schedule — Premium Ksh 299/month*")
             lines.append("_Type *upgrade* to unlock_")
 
+    return "\n".join(lines)
+
+
+def generate_host_shopping_list_from_dishes(user: dict, event: dict) -> str:
+    """User provided their own full menu — go straight to scaled shopping list."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+    event_id = event["id"]
+    is_premium = user.get("tier") == "premium"
+    guests = event.get("guest_count", 10)
+    occasion = event.get("occasion", "gathering")
+    dietary = event.get("dietary_notes") or "none"
+    own_dishes = event.get("own_dishes", "")
+
+    if not is_premium:
+        if sw:
+            return (
+                f"📝 *Menyu yako:*\n_{own_dishes}_\n\n"
+                f"⭐ *Pata orodha ya ununuzi iliyopimwa kwa wageni {guests} — Premium Ksh 299/mwezi*\n"
+                "_Andika *upgrade* kuanza_"
+            )
+        return (
+            f"📝 *Your menu:*\n_{own_dishes}_\n\n"
+            f"⭐ *Get a fully scaled shopping list for {guests} guests — Premium Ksh 299/month*\n"
+            "_Type *upgrade* to unlock_"
+        )
+
+    prompt = f"""You are a smart kitchen assistant for the Kenyan/East African market.
+
+A user is hosting {guests} people for {occasion}.
+Dietary notes: {dietary}
+
+Their planned menu:
+{own_dishes}
+
+Your job:
+1. Identify all ingredients needed across ALL their dishes
+2. Scale quantities for {guests} guests
+3. Group by supermarket category: Proteins, Vegetables & Fruits, Dairy & Eggs, Grains & Starches, Spices & Condiments, Drinks, Other
+4. Flag anything that benefits from advance prep
+
+Respond ONLY in this exact JSON format:
+{{
+  "categories": [
+    {{
+      "name": "Proteins",
+      "items": [
+        {{"ingredient": "Chicken", "quantity": "3 kg", "note": "marinate night before"}}
+      ]
+    }}
+  ],
+  "pantry_check": ["salt", "oil", "sugar"],
+  "host_tip": "One practical tip for this specific menu"
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1200,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=25,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        list_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_host_shopping_list_from_dishes failed: {e}")
+        return ("😕 Sikuweza kutengeneza orodha. Jaribu tena!" if sw
+                else "😕 Couldn't generate the shopping list. Try again!")
+
+    # Save to shopping_list_items
+    items_to_insert = []
+    for cat in list_data.get("categories", []):
+        for item in cat.get("items", []):
+            items_to_insert.append({
+                "user_id": user_id,
+                "ingredient_name": item["ingredient"],
+                "quantity": item.get("quantity", ""),
+                "source": "hosting",
+                "source_name": occasion,
+                "status": "pending",
+            })
+    if items_to_insert:
+        try:
+            supabase.table("shopping_list_items").insert(items_to_insert).execute()
+        except Exception as e:
+            log.error(f"hosting own-menu shopping insert failed: {e}")
+
+    lines = [
+        f"🛒 *Shopping List for {guests} Guests*",
+        f"_{occasion}_",
+        f"📝 _Based on: {own_dishes[:80]}{'...' if len(own_dishes) > 80 else ''}_",
+        "",
+    ]
+    for cat in list_data.get("categories", []):
+        lines.append(f"*{cat['name']}*")
+        for item in cat.get("items", []):
+            note = f" _{item['note']}_" if item.get("note") else ""
+            lines.append(f"  • {item['ingredient']} — {item.get('quantity', '')}{note}")
+        lines.append("")
+    pantry_check = list_data.get("pantry_check", [])
+    if pantry_check:
+        lines.append(f"🏠 *Check pantry first:* {', '.join(pantry_check)}")
+        lines.append("")
+    host_tip = list_data.get("host_tip", "")
+    if host_tip:
+        lines.append(f"💡 *Tip:* _{host_tip}_")
+        lines.append("")
+    lines.append("✅ _List added to your shopping list — type *shopping list* to view anytime_")
+    return "\n".join(lines)
+
+
+def generate_host_menu_completion(user: dict, event: dict) -> str:
+    """User has some dishes — suggest what's missing to complete the spread."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+    event_id = event["id"]
+    is_premium = user.get("tier") == "premium"
+    guests = event.get("guest_count", 10)
+    occasion = event.get("occasion", "gathering")
+    dietary = event.get("dietary_notes") or "none"
+    own_dishes = event.get("own_dishes", "")
+    meal_types = event.get("meal_types") or ["main"]
+    meal_labels = {
+        "drinks_snacks": "drinks & snacks", "starter": "starter / salad",
+        "main": "main course", "dessert": "dessert",
+    }
+    meals_str = ", ".join(meal_labels.get(mt, mt) for mt in meal_types)
+
+    prompt = f"""You are Tunapika, an AI kitchen assistant for the Kenyan/East African market.
+
+A user is hosting {guests} people for {occasion}.
+They want these courses covered: {meals_str}
+Dietary notes: {dietary}
+
+What they already have sorted:
+{own_dishes}
+
+Your job:
+1. Identify which courses are already covered by their dishes
+2. Suggest 2 options for each MISSING course to complete the spread
+3. Keep suggestions complementary to what they already have
+4. Keep it practical for a Kenyan home kitchen
+
+Respond ONLY in this JSON format:
+{{
+  "already_covered": ["main"],
+  "suggestions": [
+    {{
+      "course": "dessert",
+      "course_label": "Dessert",
+      "dishes": [
+        {{
+          "name": "...",
+          "description": "...",
+          "key_ingredients": ["...", "..."],
+          "cook_ahead": "..."
+        }}
+      ]
+    }}
+  ],
+  "host_tip": "One tip that ties the whole menu together"
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1200,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=25,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        completion_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_host_menu_completion failed: {e}")
+        return ("😕 Sikuweza kukamilisha menyu. Jaribu tena!" if sw
+                else "😕 Couldn't complete the menu. Try again!")
+
+    already = completion_data.get("already_covered", [])
+    suggestions = completion_data.get("suggestions", [])
+    lines = [f"🎉 *Completing Your Menu for {guests} Guests*", f"_{occasion}_", ""]
+
+    if already:
+        already_labels = [meal_labels.get(c, c) for c in already]
+        lines.append(("✅ *Tayari una:* " if sw else "✅ *Already covered:* ") + ", ".join(already_labels))
+        lines.append(f"  _{own_dishes[:100]}{'...' if len(own_dishes) > 100 else ''}_")
+        lines.append("")
+
+    if suggestions:
+        lines.append("💡 *Mapendekezo ya kukamilisha menyu yako:*" if sw
+                     else "💡 *Suggestions to complete your spread:*")
+        lines.append("")
+        for course in suggestions:
+            lines.append(f"━━━ *{course.get('course_label', '')}* ━━━")
+            for dish in course.get("dishes", []):
+                lines.append(f"\n🍽️ *{dish['name']}*")
+                lines.append(f"_{dish.get('description', '')}_")
+                ings = dish.get("key_ingredients", [])
+                if ings:
+                    lines.append("Ingredients: " + ", ".join(ings))
+                ca = dish.get("cook_ahead", "")
+                if ca and ca.lower() not in ("none", "n/a", "-", ""):
+                    lines.append(f"⏰ _Cook-ahead: {ca}_")
+            lines.append("")
+
+    host_tip = completion_data.get("host_tip", "")
+    if host_tip:
+        lines.append(f"💡 *Host tip:* _{host_tip}_")
+        lines.append("")
+
+    # Save for shopping list later
+    try:
+        supabase.table("hosting_events").update({
+            "generated_menu": {"own_dishes": own_dishes, "courses": suggestions, "host_tip": host_tip}
+        }).eq("id", event_id).execute()
+    except Exception as e:
+        log.error(f"hosting partial menu save failed: {e}")
+
+    lines.append("─────────────────────")
+    if is_premium:
+        lines.append("🛒 Type *hosting shopping list* to get a scaled list covering your whole menu"
+                     if lang == "en" else
+                     "🛒 *Andika* hosting shopping list *kupata orodha ya ununuzi iliyopimwa kwa wageni wote*")
+    else:
+        lines.append(("⭐ *Get a fully scaled shopping list for all your guests — Premium Ksh 299/month*\n"
+                      "_Type *upgrade* to unlock_") if lang == "en" else
+                     ("⭐ *Pata orodha ya ununuzi iliyopimwa kwa wageni wako wote — Premium Ksh 299/mwezi*\n"
+                      "_Andika *upgrade* kuanza_"))
     return "\n".join(lines)
 
 
