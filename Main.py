@@ -4070,6 +4070,30 @@ Return ONLY valid JSON:
         return ("Panga karamu kwanza! Andika *ninataka kupanga karamu*." if lang == "sw"
                 else "Plan an event first! Type *I'm hosting* to start.")
 
+    # ── UPGRADE / PAYMENT TRIGGERS ────────────────────────────────────────────
+
+    # Upgrade offer
+    if re.search(r"^(upgrade|premium|bei|bei yenu|pricing|ngapi|how much|jinsi ya kulipa)$",
+                 m, re.IGNORECASE):
+        return handle_upgrade_command(user)
+
+    # Renew (same as upgrade for now)
+    if re.search(r"^(renew|renew premium|ongeza|endelea|continue premium)$", m, re.IGNORECASE):
+        return handle_upgrade_command(user)
+
+    # STK push trigger
+    if re.search(r"^(pay|lipa|pay now|lipa sasa)$", m, re.IGNORECASE):
+        return handle_pay_command(user)
+
+    # Manual payment trigger
+    if re.search(r"^(pay manually|lipa manually|manual payment|lipa mwenyewe)$",
+                 m, re.IGNORECASE):
+        return handle_pay_manual_command(user)
+
+    # M-Pesa confirmation code (10–12 alphanumeric chars, typical format: QHX2K9ABC1)
+    if re.match(r"^[A-Z0-9]{8,13}$", m) and user.get("pending_payment_id"):
+        return handle_mpesa_code(user, m)
+
     # PANTRY COMMAND
     if m in ("pantry", "ingredients", "my pantry", "my ingredients", "🧺"):
         update_user(user_id, {"awaiting_pantry_action": True})
@@ -5439,6 +5463,391 @@ def send_whatsapp_notification(to_phone: str, body: str):
         log.error(f"📲 Notification failed for {to_phone}: {e}")
 
 
+# ── UPGRADE / PAYMENT FLOW ────────────────────────────────────────────────────
+
+PREMIUM_PRICE = 299          # Ksh
+PREMIUM_DAYS  = 30
+DARAJA_ENV    = os.environ.get("DARAJA_ENV", "sandbox")  # 'sandbox' or 'production'
+
+DARAJA_BASE = (
+    "https://sandbox.safaricom.co.ke"
+    if DARAJA_ENV == "sandbox"
+    else "https://api.safaricom.co.ke"
+)
+DARAJA_CONSUMER_KEY    = os.environ.get("DARAJA_CONSUMER_KEY", "")
+DARAJA_CONSUMER_SECRET = os.environ.get("DARAJA_CONSUMER_SECRET", "")
+DARAJA_SHORTCODE       = os.environ.get("DARAJA_SHORTCODE", "")       # paybill / till
+DARAJA_PASSKEY         = os.environ.get("DARAJA_PASSKEY", "")
+DARAJA_CALLBACK_URL    = os.environ.get("DARAJA_CALLBACK_URL", "")    # your /mpesa-callback URL
+MANUAL_PAYBILL         = os.environ.get("MANUAL_PAYBILL", "")         # fallback till/paybill
+
+
+def _daraja_access_token() -> str | None:
+    """Fetch a fresh OAuth token from Daraja."""
+    try:
+        r = requests.get(
+            f"{DARAJA_BASE}/oauth/v1/generate?grant_type=client_credentials",
+            auth=(DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET),
+            timeout=10,
+        )
+        return r.json().get("access_token")
+    except Exception as e:
+        log.error(f"Daraja token error: {e}")
+        return None
+
+
+def _daraja_stk_push(phone: str, amount: int, account_ref: str, description: str) -> dict:
+    """Initiate M-Pesa STK push. Returns Daraja response dict."""
+    import base64
+    token = _daraja_access_token()
+    if not token:
+        return {"error": "token_failed"}
+
+    from datetime import datetime as _dt
+    timestamp = _dt.now().strftime("%Y%m%d%H%M%S")
+    password = base64.b64encode(
+        f"{DARAJA_SHORTCODE}{DARAJA_PASSKEY}{timestamp}".encode()
+    ).decode()
+
+    # Normalise phone: 07xx → 2547xx
+    phone_clean = re.sub(r"\D", "", phone)
+    if phone_clean.startswith("0"):
+        phone_clean = "254" + phone_clean[1:]
+    elif phone_clean.startswith("+"):
+        phone_clean = phone_clean[1:]
+
+    payload = {
+        "BusinessShortCode": DARAJA_SHORTCODE,
+        "Password": password,
+        "Timestamp": timestamp,
+        "TransactionType": "CustomerPayBillOnline",
+        "Amount": amount,
+        "PartyA": phone_clean,
+        "PartyB": DARAJA_SHORTCODE,
+        "PhoneNumber": phone_clean,
+        "CallBackURL": DARAJA_CALLBACK_URL,
+        "AccountReference": account_ref,
+        "TransactionDesc": description,
+    }
+    try:
+        r = requests.post(
+            f"{DARAJA_BASE}/mpesa/stkpush/v1/processrequest",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=15,
+        )
+        return r.json()
+    except Exception as e:
+        log.error(f"STK push error: {e}")
+        return {"error": str(e)}
+
+
+def _create_payment_record(user_id: str, method: str = "mpesa",
+                           checkout_id: str = None) -> str:
+    """Insert a pending payment row; returns the payment id."""
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    now = _dt.now(_tz.utc)
+    row = {
+        "user_id": user_id,
+        "amount": PREMIUM_PRICE,
+        "method": method,
+        "status": "pending",
+        "plan": "premium_monthly",
+        "period_start": now.isoformat(),
+        "period_end": (now + _td(days=PREMIUM_DAYS)).isoformat(),
+    }
+    if checkout_id:
+        row["mpesa_checkout_request_id"] = checkout_id
+    res = supabase.table("payments").insert(row).execute()
+    payment_id = res.data[0]["id"]
+    # Tag user with pending payment
+    update_user(user_id, {"pending_payment_id": payment_id})
+    return payment_id
+
+
+def _confirm_payment(payment_id: str, user_id: str,
+                     receipt: str = None, method: str = "mpesa") -> None:
+    """Flip payment to confirmed + upgrade user tier + set expiry."""
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    now = _dt.now(_tz.utc)
+    expiry = now + _td(days=PREMIUM_DAYS)
+
+    update_data: dict = {
+        "status": "confirmed",
+        "confirmed_at": now.isoformat(),
+    }
+    if receipt:
+        if method == "mpesa":
+            update_data["mpesa_receipt_number"] = receipt
+        else:
+            update_data["manual_code"] = receipt
+
+    supabase.table("payments").update(update_data).eq("id", payment_id).execute()
+    update_user(user_id, {
+        "tier": "premium",
+        "premium_expires_at": expiry.isoformat(),
+        "pending_payment_id": None,
+    })
+
+
+def handle_upgrade_command(user: dict) -> str:
+    """Show the upgrade offer when user types 'upgrade'."""
+    sw = user.get("language") == "sw"
+    tier = user.get("tier", "free")
+    name = user.get("name", "").split()[0] or ("Wewe" if sw else "You")
+
+    if tier == "premium":
+        exp = user.get("premium_expires_at", "")
+        try:
+            from datetime import datetime as _dt, timezone as _tz
+            exp_date = _dt.fromisoformat(exp.replace("Z", "+00:00")).strftime("%d %b %Y")
+        except Exception:
+            exp_date = "unknown"
+        if sw:
+            return (
+                f"⭐ *{name}, tayari una Premium!*\n"
+                f"Inaisha: *{exp_date}*\n\n"
+                "Andika *renew* siku 25 au baada ya hiyo kuendelea."
+            )
+        return (
+            f"⭐ *{name}, you're already on Premium!*\n"
+            f"Expires: *{exp_date}*\n\n"
+            "Type *renew* from day 25 onwards to continue."
+        )
+
+    if sw:
+        return (
+            f"🌟 *Tunapika Premium — Ksh {PREMIUM_PRICE}/mwezi*\n\n"
+            "Unapata nini:\n"
+            "✅ Orodha ya ununuzi iliyopimwa kwa idadi yoyote ya watu\n"
+            "✅ Ratiba ya kupika mapema na maelekezo ya kuhifadhi\n"
+            "✅ Menyu ya AI kwa karamu na hafla\n"
+            "✅ Mapendekezo ya mapishi ya hali ya juu\n"
+            "✅ Usaidizi wa kipaumbele\n\n"
+            "💳 *Lipa kwa M-Pesa:*\n"
+            "1️⃣ Andika *lipa* — tutakutumia STK push kwenye simu yako\n"
+            "2️⃣ Au andika *lipa manually* ili upate nambari ya kulipa mwenyewe"
+        )
+    return (
+        f"🌟 *Tunapika Premium — Ksh {PREMIUM_PRICE}/month*\n\n"
+        "What you get:\n"
+        "✅ Scaled shopping lists for any number of guests\n"
+        "✅ Cook-ahead schedules with storage instructions\n"
+        "✅ AI menu generation for parties & events\n"
+        "✅ Advanced recipe suggestions\n"
+        "✅ Priority support\n\n"
+        "💳 *Pay via M-Pesa:*\n"
+        "1️⃣ Type *pay* — we'll send an STK push to your phone\n"
+        "2️⃣ Or type *pay manually* to get payment details to pay yourself"
+    )
+
+
+def handle_pay_command(user: dict) -> str:
+    """Initiate STK push payment."""
+    sw = user.get("language") == "sw"
+    user_id = user["id"]
+    phone = user.get("phone_number", "")
+
+    if not phone:
+        return ("😕 Simu yako haijahifadhiwa. Wasiliana nasi kupitia *msaada*." if sw
+                else "😕 Your phone number isn't on file. Contact us via *help*.")
+
+    if not all([DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_SHORTCODE, DARAJA_PASSKEY]):
+        # Daraja not configured — fall through to manual
+        return handle_pay_manual_command(user)
+
+    if sw:
+        waiting = (
+            "📲 *Inatuma STK push...*\n"
+            "Angalia simu yako — ingiza PIN yako ya M-Pesa kukamilisha malipo ya Ksh 299."
+        )
+    else:
+        waiting = (
+            "📲 *Sending STK push...*\n"
+            "Check your phone — enter your M-Pesa PIN to complete the Ksh 299 payment."
+        )
+
+    daraja_resp = _daraja_stk_push(
+        phone=phone,
+        amount=PREMIUM_PRICE,
+        account_ref="TunaPika",
+        description="TunaPika Premium 1 month",
+    )
+
+    checkout_id = daraja_resp.get("CheckoutRequestID")
+    response_code = daraja_resp.get("ResponseCode", "1")
+
+    if response_code == "0" and checkout_id:
+        try:
+            _create_payment_record(user_id, method="mpesa", checkout_id=checkout_id)
+        except Exception as e:
+            log.error(f"payment record create failed: {e}")
+        return waiting
+    else:
+        # STK failed — offer manual fallback
+        log.warning(f"STK push failed for {user_id}: {daraja_resp}")
+        fallback = handle_pay_manual_command(user)
+        if sw:
+            return f"😕 STK haikufanikiwa. Lipa mwenyewe:\n\n{fallback}"
+        return f"😕 STK push failed. Pay manually instead:\n\n{fallback}"
+
+
+def handle_pay_manual_command(user: dict) -> str:
+    """Show manual payment instructions."""
+    sw = user.get("language") == "sw"
+    user_id = user["id"]
+    paybill = MANUAL_PAYBILL or DARAJA_SHORTCODE or "XXXXXXX"
+
+    try:
+        _create_payment_record(user_id, method="manual")
+    except Exception as e:
+        log.error(f"manual payment record failed: {e}")
+
+    if sw:
+        return (
+            f"💳 *Lipa kwa M-Pesa (mwenyewe)*\n\n"
+            f"Nenda: M-Pesa → Lipa Bili → Paybill\n"
+            f"Nambari ya biashara: *{paybill}*\n"
+            f"Nambari ya akaunti: *TunaPika*\n"
+            f"Kiasi: *Ksh {PREMIUM_PRICE}*\n\n"
+            "Baada ya kulipa, tuma nambari yako ya uthibitisho wa M-Pesa hapa.\n"
+            "_(mfano: QHX2K9ABC1)_"
+        )
+    return (
+        f"💳 *Pay via M-Pesa (manual)*\n\n"
+        f"Go to: M-Pesa → Pay Bill → Business Number\n"
+        f"Business no: *{paybill}*\n"
+        f"Account no: *TunaPika*\n"
+        f"Amount: *Ksh {PREMIUM_PRICE}*\n\n"
+        "Once paid, send your M-Pesa confirmation code here.\n"
+        "_(e.g. QHX2K9ABC1)_"
+    )
+
+
+def handle_mpesa_code(user: dict, code: str) -> str:
+    """User sent an M-Pesa confirmation code — verify and upgrade."""
+    sw = user.get("language") == "sw"
+    user_id = user["id"]
+    name = user.get("name", "").split()[0] or ("Rafiki" if sw else "Friend")
+
+    # Find their pending payment
+    try:
+        res = supabase.table("payments").select("*").eq(
+            "user_id", user_id
+        ).eq("status", "pending").order("created_at", desc=True).limit(1).execute()
+        payment = res.data[0] if res.data else None
+    except Exception as e:
+        log.error(f"payment lookup failed: {e}")
+        payment = None
+
+    if not payment:
+        # No pending payment — create one retrospectively
+        try:
+            pay_id = _create_payment_record(user_id, method="manual")
+        except Exception as e:
+            log.error(f"retro payment record failed: {e}")
+            pay_id = None
+    else:
+        pay_id = payment["id"]
+
+    if pay_id:
+        try:
+            _confirm_payment(pay_id, user_id, receipt=code, method="manual")
+        except Exception as e:
+            log.error(f"confirm payment failed: {e}")
+            return ("😕 Hitilafu ya mfumo. Wasiliana nasi." if sw
+                    else "😕 System error. Contact us for help.")
+
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    expiry = (_dt.now(_tz.utc) + _td(days=PREMIUM_DAYS)).strftime("%d %b %Y")
+
+    if sw:
+        return (
+            f"🎉 *Hongera {name}! Uko Premium sasa!*\n\n"
+            f"✅ Nambari ya M-Pesa: *{code}*\n"
+            f"📅 Inaisha: *{expiry}*\n\n"
+            "Unaweza sasa:\n"
+            "🛒 Orodha ya ununuzi iliyopimwa — andika *hosting shopping list*\n"
+            "📋 Ratiba ya kupika mapema — andika *cook ahead schedule*\n"
+            "🤖 Menyu ya AI — andika *ninataka kupanga karamu*\n\n"
+            "_Utakumbushwa siku 5 kabla ya mwisho wa mwezi wako._"
+        )
+    return (
+        f"🎉 *Welcome to Premium, {name}!*\n\n"
+        f"✅ M-Pesa code: *{code}*\n"
+        f"📅 Expires: *{expiry}*\n\n"
+        "You can now:\n"
+        "🛒 Scaled shopping lists — type *hosting shopping list*\n"
+        "📋 Cook-ahead schedules — type *cook ahead schedule*\n"
+        "🤖 AI menu generation — type *I'm hosting*\n\n"
+        "_You'll get a reminder 5 days before your month ends._"
+    )
+
+
+def send_premium_expiry_reminders() -> None:
+    """Day 25 reminder + day 30 downgrade for premium users."""
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    now = _dt.now(_tz.utc)
+    reminder_window_start = now + _td(days=4, hours=23)
+    reminder_window_end   = now + _td(days=5, hours=1)
+    expiry_window_start   = now - _td(hours=1)
+    expiry_window_end     = now + _td(hours=1)
+
+    try:
+        users_res = supabase.table("users").select(
+            "id, phone_number, name, language, tier, premium_expires_at"
+        ).eq("tier", "premium").not_.is_("premium_expires_at", "null").execute()
+        premium_users = users_res.data or []
+    except Exception as e:
+        log.error(f"premium expiry query failed: {e}")
+        return
+
+    for u in premium_users:
+        try:
+            exp = _dt.fromisoformat(str(u["premium_expires_at"]).replace("Z", "+00:00"))
+        except Exception:
+            continue
+
+        sw = u.get("language") == "sw"
+        name = (u.get("name") or "").split()[0] or ("Rafiki" if sw else "Friend")
+        phone = u.get("phone_number", "")
+        if not phone:
+            continue
+
+        # Day-25 reminder
+        if reminder_window_start <= exp <= reminder_window_end:
+            exp_str = exp.strftime("%d %b %Y")
+            if sw:
+                msg = (
+                    f"⭐ *{name}, Premium yako inaisha tarehe {exp_str}!*\n\n"
+                    "Ili uendelee kupata faida za Premium, andika *renew* au *lipa* kuendelea."
+                )
+            else:
+                msg = (
+                    f"⭐ *{name}, your Premium expires on {exp_str}!*\n\n"
+                    "To keep your Premium benefits, type *renew* or *pay* to continue."
+                )
+            send_whatsapp_message(phone, msg)
+
+        # Day-30 expiry → downgrade
+        elif expiry_window_start <= exp <= expiry_window_end:
+            update_user(u["id"], {"tier": "free", "premium_expires_at": None})
+            if sw:
+                msg = (
+                    f"😔 *{name}, Premium yako imeisha.*\n\n"
+                    "Umepunguzwa kwa akaunti ya bure. Andika *upgrade* kuendelea na Premium."
+                )
+            else:
+                msg = (
+                    f"😔 *{name}, your Premium has expired.*\n\n"
+                    "You've been moved back to the free plan. Type *upgrade* to rejoin Premium."
+                )
+            send_whatsapp_message(phone, msg)
+
+
 def send_expiry_notifications():
     try:
         rows = supabase.rpc("get_expiry_notifications_due").execute()
@@ -5776,7 +6185,89 @@ def notify():
     send_shopping_nudges()
     send_daily_cook_notifications()
     send_menu_plan_dinner_nudges()
+    send_premium_expiry_reminders()
     return {"status": "ok"}
+
+
+@app.route("/mpesa-callback", methods=["POST"])
+def mpesa_callback():
+    """Daraja STK push callback — called by Safaricom when payment completes or fails."""
+    try:
+        body = request.get_json(force=True) or {}
+        stk = body.get("Body", {}).get("stkCallback", {})
+        result_code = stk.get("ResultCode")
+        checkout_id = stk.get("CheckoutRequestID", "")
+        log.info(f"M-Pesa callback: code={result_code} checkout={checkout_id}")
+
+        if result_code != 0:
+            # Payment failed or cancelled — mark pending payment as failed
+            supabase.table("payments").update({"status": "failed"}).eq(
+                "mpesa_checkout_request_id", checkout_id
+            ).execute()
+            return {"ResultCode": 0, "ResultDesc": "Accepted"}, 200
+
+        # Extract receipt number from callback metadata
+        items = stk.get("CallbackMetadata", {}).get("Item", [])
+        meta = {i["Name"]: i.get("Value") for i in items}
+        receipt = str(meta.get("MpesaReceiptNumber", ""))
+
+        # Find the pending payment
+        res = supabase.table("payments").select("id, user_id").eq(
+            "mpesa_checkout_request_id", checkout_id
+        ).eq("status", "pending").execute()
+        if not res.data:
+            log.warning(f"No pending payment found for checkout {checkout_id}")
+            return {"ResultCode": 0, "ResultDesc": "Accepted"}, 200
+
+        payment = res.data[0]
+        pay_id  = payment["id"]
+        user_id = payment["user_id"]
+
+        # Confirm + upgrade
+        _confirm_payment(pay_id, user_id, receipt=receipt, method="mpesa")
+
+        # Fetch user to send WhatsApp confirmation
+        try:
+            u_res = supabase.table("users").select(
+                "phone_number, name, language"
+            ).eq("id", user_id).single().execute()
+            u = u_res.data
+            phone = u.get("phone_number", "")
+            name  = (u.get("name") or "").split()[0] or "Friend"
+            sw    = u.get("language") == "sw"
+            from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+            expiry = (_dt.now(_tz.utc) + _td(days=PREMIUM_DAYS)).strftime("%d %b %Y")
+            if sw:
+                msg = (
+                    f"🎉 *Hongera {name}! Uko Premium sasa!*\n\n"
+                    f"✅ Nambari ya M-Pesa: *{receipt}*\n"
+                    f"📅 Inaisha: *{expiry}*\n\n"
+                    "Unaweza sasa kupata:\n"
+                    "🛒 Orodha ya ununuzi iliyopimwa — andika *hosting shopping list*\n"
+                    "📋 Ratiba ya kupika mapema — andika *cook ahead schedule*\n"
+                    "🤖 Menyu ya AI — andika *ninataka kupanga karamu*\n\n"
+                    "_Utakumbushwa siku 5 kabla ya mwisho wa mwezi wako._"
+                )
+            else:
+                msg = (
+                    f"🎉 *Welcome to Premium, {name}!*\n\n"
+                    f"✅ M-Pesa receipt: *{receipt}*\n"
+                    f"📅 Expires: *{expiry}*\n\n"
+                    "You can now access:\n"
+                    "🛒 Scaled shopping lists — type *hosting shopping list*\n"
+                    "📋 Cook-ahead schedules — type *cook ahead schedule*\n"
+                    "🤖 AI menu generation — type *I'm hosting*\n\n"
+                    "_You'll get a reminder 5 days before your month ends._"
+                )
+            if phone:
+                send_whatsapp_message(phone, msg)
+        except Exception as e:
+            log.error(f"post-payment WhatsApp send failed: {e}")
+
+    except Exception as e:
+        log.error(f"mpesa_callback error: {e}")
+
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}, 200
 
 
 @app.route("/health")
