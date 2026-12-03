@@ -1459,72 +1459,169 @@ def handle_hosting_state(user: dict, msg: str) -> str:
         update_user(user_id, {"hosting_step": 2})
         if sw:
             return (
-                "👌 *" + m + "*!\n\n"
-                "2️⃣ *Wageni wangapi unatarajia?*\n"
+                "👌 *" + m + "*! 🎉\n\n"
+                "2️⃣ *Tarehe ya tukio ni lini?*\n"
+                "_(mfano: Desemba 25, Jumamosi ijayo, leo, kesho...)_"
+            )
+        return (
+            "👌 *" + m + "*! 🎉\n\n"
+            "2️⃣ *When is the event?*\n"
+            "_(e.g. December 25, this Saturday, today, tomorrow...)_"
+        )
+
+    # ── STEP 2: Event date ─────────────────────────────────────────────────────
+    if step == 2:
+        from datetime import datetime, date, timedelta
+        ml = m.lower().strip()
+        event_date: date | None = None
+
+        # Parse common patterns
+        today = date.today()
+        if re.search(r"leo|today", ml):
+            event_date = today
+        elif re.search(r"kesho|tomorrow", ml):
+            event_date = today + timedelta(days=1)
+        elif re.search(r"jumatatu|monday", ml):
+            days_ahead = (0 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumanne|tuesday", ml):
+            days_ahead = (1 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumatano|wednesday", ml):
+            days_ahead = (2 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"alhamisi|thursday", ml):
+            days_ahead = (3 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"ijumaa|friday", ml):
+            days_ahead = (4 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumamosi|saturday", ml):
+            days_ahead = (5 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumapili|sunday", ml):
+            days_ahead = (6 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        else:
+            # Try numeric date formats: 25/12, 25 Dec, Dec 25, 2026-12-25
+            for fmt in ("%d/%m/%Y", "%d/%m", "%d %B %Y", "%d %B", "%B %d %Y",
+                        "%B %d", "%Y-%m-%d", "%d-%m-%Y"):
+                try:
+                    parsed = datetime.strptime(m.strip(), fmt)
+                    event_date = parsed.replace(
+                        year=today.year if parsed.year == 1900 else parsed.year
+                    ).date()
+                    break
+                except ValueError:
+                    continue
+            # Also try abbreviated months: 25 Dec, 25 Dec 2026
+            if not event_date:
+                hit = re.search(
+                    r"(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+                    r"|januari|februari|machi|aprili|mei|juni|julai|agosti|septemba|oktoba|novemba|desemba)",
+                    ml
+                )
+                if hit:
+                    month_map = {
+                        "jan": 1, "januari": 1, "feb": 2, "februari": 2,
+                        "mar": 3, "machi": 3, "apr": 4, "aprili": 4,
+                        "may": 5, "mei": 5, "jun": 6, "juni": 6,
+                        "jul": 7, "julai": 7, "aug": 8, "agosti": 8,
+                        "sep": 9, "septemba": 9, "oct": 10, "oktoba": 10,
+                        "nov": 11, "novemba": 11, "dec": 12, "desemba": 12,
+                    }
+                    day = int(hit.group(1))
+                    month = month_map.get(hit.group(2)[:3].lower(), 0) or month_map.get(hit.group(2).lower(), 0)
+                    if month:
+                        yr = today.year if date(today.year, month, day) >= today else today.year + 1
+                        try:
+                            event_date = date(yr, month, day)
+                        except ValueError:
+                            pass
+
+        if not event_date:
+            return ("Samahani, sikuelewa tarehe. Jaribu kama *Desemba 25* au *Jumamosi*." if sw
+                    else "Sorry, I didn't catch that date. Try something like *December 25* or *this Saturday*.")
+
+        date_str = event_date.isoformat()
+        days_away = (event_date - today).days
+        supabase.table("hosting_events").update({"event_date": date_str}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 3})
+
+        if days_away == 0:
+            days_label = "leo!" if sw else "today!"
+        elif days_away == 1:
+            days_label = "kesho!" if sw else "tomorrow!"
+        else:
+            days_label = f"siku {days_away} zinazoenda!" if sw else f"in {days_away} days!"
+
+        date_display = event_date.strftime("%A, %d %B %Y")
+        if sw:
+            return (
+                f"📅 *{date_display}* — {days_label}\n\n"
+                "3️⃣ *Wageni wangapi unatarajia?*\n"
                 "_(Andika nambari tu, mfano: 20)_"
             )
         return (
-            "👌 *" + m + "*!\n\n"
-            "2️⃣ *How many guests are you expecting?*\n"
+            f"📅 *{date_display}* — {days_label}\n\n"
+            "3️⃣ *How many guests are you expecting?*\n"
             "_(Just the number, e.g. 20)_"
         )
 
-    # ── STEP 2: Guest count ────────────────────────────────────────────────────
-    if step == 2:
+    # ── STEP 3: Guest count ────────────────────────────────────────────────────
+    if step == 3:
         nums = re.findall(r"\d+", m)
         if not nums:
             return ("Samahani, ninahitaji nambari tu. Wageni wangapi?" if sw
                     else "I need a number — how many guests?")
         count = int(nums[0])
         supabase.table("hosting_events").update({"guest_count": count}).eq("id", event_id).execute()
-        update_user(user_id, {"hosting_step": 3})
+        update_user(user_id, {"hosting_step": 4})
         if sw:
             return (
                 f"✅ *Wageni {count}* — vizuri!\n\n"
-                "3️⃣ *Je, una bajeti?*\n"
+                "4️⃣ *Je, una bajeti?*\n"
                 "_(Andika kiasi kwa Ksh, mfano: *5000* au *500 kwa kichwa* — au andika *hapana* kuruka)_"
             )
         return (
             f"✅ *{count} guests* — noted!\n\n"
-            "3️⃣ *Do you have a budget in mind?*\n"
+            "4️⃣ *Do you have a budget in mind?*\n"
             "_(Enter amount in Ksh, e.g. *5000* or *500 per head* — or type *skip* to skip)_"
         )
 
-    # ── STEP 3: Budget ─────────────────────────────────────────────────────────
-    if step == 3:
+    # ── STEP 4: Budget ─────────────────────────────────────────────────────────
+    if step == 4:
         ml = m.lower()
-        budget_update: dict = {}
-        if re.search(r"skip|hapana|no budget|sijui", ml):
-            pass  # no budget set
-        else:
+        if not re.search(r"skip|hapana|no budget|sijui", ml):
             nums = re.findall(r"[\d,]+", m.replace(",", ""))
             if nums:
                 amount = float(re.sub(r"[^\d.]", "", nums[0]))
                 b_type = "per_head" if re.search(r"per head|kwa kichwa|each|kila mtu", ml) else "total"
-                budget_update = {"budget": amount, "budget_type": b_type}
-                supabase.table("hosting_events").update(budget_update).eq("id", event_id).execute()
-        update_user(user_id, {"hosting_step": 4})
+                supabase.table("hosting_events").update(
+                    {"budget": amount, "budget_type": b_type}
+                ).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 5})
         if sw:
             return (
-                "4️⃣ *Je, kuna mahitaji maalum ya chakula kwa wageni wako?*\n"
+                "5️⃣ *Je, kuna mahitaji maalum ya chakula kwa wageni wako?*\n"
                 "_(mfano: hakuna nyama ya nguruwe, mboga tu, wasio na gluten...)_\n\n"
                 "_Andika *hapana* kama hakuna_"
             )
         return (
-            "4️⃣ *Any dietary requirements for your guests?*\n"
+            "5️⃣ *Any dietary requirements for your guests?*\n"
             "_(e.g. no pork, vegetarian options, gluten-free, halal...)_\n\n"
             "_Type *none* if no restrictions_"
         )
 
-    # ── STEP 4: Dietary ────────────────────────────────────────────────────────
-    if step == 4:
+    # ── STEP 5: Dietary ────────────────────────────────────────────────────────
+    if step == 5:
         ml = m.lower()
         dietary = None if re.search(r"^(none|no|hapana|nope|nothing|hakuna)$", ml) else m
         supabase.table("hosting_events").update({"dietary_notes": dietary}).eq("id", event_id).execute()
-        update_user(user_id, {"hosting_step": 5})
+        update_user(user_id, {"hosting_step": 6})
         if sw:
             return (
-                "5️⃣ *Unataka kupanga nini?* (chagua yote yanayofaa)\n\n"
+                "6️⃣ *Unataka kupanga nini?* (chagua yote yanayofaa)\n\n"
                 "1️⃣ 🍹 Vinywaji & vitafunio\n"
                 "2️⃣ 🥗 Starter / saladi\n"
                 "3️⃣ 🍖 Mlo mkuu\n"
@@ -1533,7 +1630,7 @@ def handle_hosting_state(user: dict, msg: str) -> str:
                 "_Andika nambari, mfano: 1,3,4 au 5 kwa yote_"
             )
         return (
-            "5️⃣ *What do you want on the menu?* (pick all that apply)\n\n"
+            "6️⃣ *What do you want on the menu?* (pick all that apply)\n\n"
             "1️⃣ 🍹 Drinks & snacks\n"
             "2️⃣ 🥗 Starter / salad\n"
             "3️⃣ 🍖 Main course\n"
@@ -1542,8 +1639,8 @@ def handle_hosting_state(user: dict, msg: str) -> str:
             "_Type numbers e.g. 1,3,4 or 5 for everything_"
         )
 
-    # ── STEP 5: Meal types → ask menu preference ──────────────────────────────
-    if step == 5:
+    # ── STEP 6: Meal types → ask menu preference ──────────────────────────────
+    if step == 6:
         meal_map = {
             "1": "drinks_snacks", "2": "starter", "3": "main", "4": "dessert"
         }
@@ -1554,27 +1651,26 @@ def handle_hosting_state(user: dict, msg: str) -> str:
             meal_types = [meal_map[n] for n in chosen_nums if n in meal_map]
         if not meal_types:
             meal_types = ["main"]
-
         supabase.table("hosting_events").update({"meal_types": meal_types}).eq("id", event_id).execute()
-        update_user(user_id, {"hosting_step": 6})
+        update_user(user_id, {"hosting_step": 7})
         if sw:
             return (
-                "6️⃣ *Una mpango wa menyu tayari?*\n\n"
+                "7️⃣ *Una mpango wa menyu tayari?*\n\n"
                 "1️⃣ 🤖 Nipendekezee menyu kamili\n"
                 "2️⃣ 📝 Nina menyu yangu — nisaidie tu orodha ya ununuzi\n"
                 "3️⃣ 🔀 Nina baadhi ya vyakula — niongezee mengine\n"
             )
         return (
-            "6️⃣ *Do you already have a menu in mind?*\n\n"
+            "7️⃣ *Do you already have a menu in mind?*\n\n"
             "1️⃣ 🤖 Suggest a full menu for me\n"
             "2️⃣ 📝 I have my menu — just help with the shopping list\n"
             "3️⃣ 🔀 I have some dishes — suggest what to add\n"
         )
 
-    # ── STEP 6: Menu mode choice ───────────────────────────────────────────────
-    if step == 6:
+    # ── STEP 7: Menu mode choice ───────────────────────────────────────────────
+    if step == 7:
         ml = m.lower()
-        if m in ("1",) or re.search(r"suggest|nipendekezee|full menu|kamili", ml):
+        if m == "1" or re.search(r"suggest|nipendekezee|full menu|kamili", ml):
             mode = "suggest"
             supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
             update_user(user_id, {"hosting_step": None})
@@ -1586,10 +1682,10 @@ def handle_hosting_state(user: dict, msg: str) -> str:
                 return ("😕 Hitilafu. Jaribu tena." if sw else "😕 Something went wrong. Try again!")
             return generate_host_menu(user, event)
 
-        elif m in ("2",) or re.search(r"nina menyu|my menu|own menu|nisaidie.*orodha|shopping|already have", ml):
+        elif m == "2" or re.search(r"nina menyu|my menu|own menu|nisaidie.*orodha|already have", ml):
             mode = "own"
             supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
-            update_user(user_id, {"hosting_step": 7})
+            update_user(user_id, {"hosting_step": 8})
             if sw:
                 return (
                     "📝 *Nzuri! Niambie menyu yako.*\n\n"
@@ -1602,10 +1698,10 @@ def handle_hosting_state(user: dict, msg: str) -> str:
                 "_(e.g. Pilau, Kachumbari, Chicken wings, Chocolate cake)_"
             )
 
-        elif m in ("3",) or re.search(r"baadhi|some dishes|partial|niongezee|add more|help.*complete", ml):
+        elif m == "3" or re.search(r"baadhi|some dishes|partial|niongezee|add more|help.*complete", ml):
             mode = "partial"
             supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
-            update_user(user_id, {"hosting_step": 7})
+            update_user(user_id, {"hosting_step": 8})
             if sw:
                 return (
                     "🔀 *Sawa! Niambie una nini tayari.*\n\n"
@@ -1617,29 +1713,23 @@ def handle_hosting_state(user: dict, msg: str) -> str:
                 "List the dishes you already have sorted:\n"
                 "_(e.g. I have pilau and kachumbari sorted — need a starter and dessert)_"
             )
-
         else:
-            if sw:
-                return "Chagua 1, 2 au 3:"
-            return "Please choose 1, 2 or 3:"
+            return ("Chagua 1, 2 au 3." if sw else "Please choose 1, 2 or 3.")
 
-    # ── STEP 7: User's dishes (own or partial) ─────────────────────────────────
-    if step == 7:
-        # Save whatever they typed as their dish list
+    # ── STEP 8: User's dishes (own or partial) ─────────────────────────────────
+    if step == 8:
         supabase.table("hosting_events").update({"own_dishes": m}).eq("id", event_id).execute()
         update_user(user_id, {"hosting_step": None})
-
         try:
             ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
             event = ev_res.data
         except Exception as e:
             log.error(f"hosting fetch failed: {e}")
             return ("😕 Hitilafu. Jaribu tena." if sw else "😕 Something went wrong. Try again!")
-
         mode = event.get("menu_mode", "own")
         if mode == "own":
             return generate_host_shopping_list_from_dishes(user, event)
-        else:  # partial
+        else:
             return generate_host_menu_completion(user, event)
 
     # Fallback — reset
@@ -2041,9 +2131,11 @@ Respond ONLY in this JSON format:
 
     lines.append("─────────────────────")
     if is_premium:
-        lines.append("🛒 Type *hosting shopping list* to get a scaled list covering your whole menu"
+        lines.append("🛒 Type *hosting shopping list* to get a scaled list covering your whole menu\n"
+                     "📋 Type *cook ahead schedule* to plan your prep day by day"
                      if lang == "en" else
-                     "🛒 *Andika* hosting shopping list *kupata orodha ya ununuzi iliyopimwa kwa wageni wote*")
+                     "🛒 *Andika* hosting shopping list *kupata orodha ya ununuzi iliyopimwa kwa wageni wote*\n"
+                     "📋 *Andika* cook ahead schedule *kupanga ratiba ya kupika mapema*")
     else:
         lines.append(("⭐ *Get a fully scaled shopping list for all your guests — Premium Ksh 299/month*\n"
                       "_Type *upgrade* to unlock_") if lang == "en" else
@@ -2171,6 +2263,221 @@ Your job:
         lines.append("")
 
     lines.append("✅ _List added to your shopping list — type *shopping list* to view anytime_")
+    return "\n".join(lines)
+
+
+def generate_cook_ahead_schedule(user: dict, event: dict) -> str:
+    """Generate a cook-ahead prep schedule working backwards from event_date (Premium)."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+
+    if user.get("tier") != "premium":
+        return (
+            "⭐ *Ratiba ya kupika mapema ni ya Premium tu.*\n\n"
+            "Pata Premium kwa Ksh 299/mwezi — andika *upgrade*." if sw else
+            "⭐ *Cook-ahead schedules are a Premium feature.*\n\n"
+            "Unlock Premium for Ksh 299/month — type *upgrade*."
+        )
+
+    from datetime import date, timedelta
+
+    event_date_raw = event.get("event_date")
+    if not event_date_raw:
+        return (
+            "😕 Sijui tarehe ya tukio lako. Anza upya na *ninataka kupanga karamu* ili niweke tarehe." if sw
+            else "😕 I don't have the date for your event. Start a new plan with *I'm hosting* to set the date."
+        )
+
+    try:
+        event_date = date.fromisoformat(str(event_date_raw))
+    except ValueError:
+        return ("😕 Tarehe si sahihi. Jaribu tena." if sw else "😕 Invalid event date. Try again.")
+
+    today = date.today()
+    days_away = (event_date - today).days
+
+    menu_data = event.get("generated_menu")
+    own_dishes = event.get("own_dishes", "")
+    occasion = event.get("occasion", "gathering")
+    guests = event.get("guest_count", 10)
+    dietary = event.get("dietary_notes") or "none"
+
+    # Build menu description for the prompt
+    if menu_data and menu_data.get("courses"):
+        dish_list = []
+        for course in menu_data["courses"]:
+            for dish in course.get("dishes", []):
+                dish_list.append(dish.get("name", ""))
+        menu_desc = ", ".join(d for d in dish_list if d)
+    elif own_dishes:
+        menu_desc = own_dishes
+    else:
+        return (
+            "😕 Ninahitaji menyu yako kwanza ili nifanye ratiba ya kupika mapema." if sw
+            else "😕 I need your menu first to create a cook-ahead schedule."
+        )
+
+    # Build timeline buckets based on days_away
+    if days_away >= 3:
+        timeline_note = "The event is in {days} days so there is time to spread prep across multiple days.".format(
+            days=days_away)
+    elif days_away == 2:
+        timeline_note = "The event is in 2 days — moderate prep window."
+    elif days_away == 1:
+        timeline_note = "The event is TOMORROW — focus on what can genuinely be done tonight."
+    else:
+        timeline_note = "The event is TODAY — only include immediate day-of tasks."
+
+    prompt = f"""You are an expert catering chef helping someone host {guests} guests for {occasion}.
+Dietary notes: {dietary}
+Menu: {menu_desc}
+Event date: {event_date.strftime('%A, %d %B %Y')} ({days_away} days away from today)
+{timeline_note}
+
+Create a detailed cook-ahead schedule. For each prep task include:
+- WHAT to do (specific action)
+- HOW LONG it takes
+- STORAGE INSTRUCTIONS: exactly how to store it (fridge or freezer, what container type, how long it keeps, any reheating tip)
+
+Group tasks into these time buckets (only include buckets that apply given the days available):
+- "3+ days before": dry prep, marinades, spice blends, stocks
+- "day before": slow-cook items, doughs, sauces, marinating proteins
+- "morning of event": roasting, baking, early assembly
+- "1-2 hours before": final cooking, reheating, plating prep
+- "just before serving": garnishes, dressing salads, final seasoning
+
+Also include a DAY-OF TIMELINE showing what order to do things on the event day with estimated times (work backwards from serving time — assume 1pm lunch or 7pm dinner unless it's a specific meal type).
+
+Output ONLY valid JSON:
+{{
+  "schedule": [
+    {{
+      "bucket": "day before",
+      "tasks": [
+        {{
+          "task": "Marinate the chicken overnight",
+          "duration": "15 min active",
+          "storage": {{
+            "method": "fridge",
+            "container": "covered bowl or zip-lock bag",
+            "keeps": "up to 24 hours",
+            "tip": "Remove from fridge 30 min before cooking to come to room temp"
+          }}
+        }}
+      ]
+    }}
+  ],
+  "day_of_timeline": [
+    {{"time": "9:00 AM", "task": "Start rice cooker and prep garnishes"}},
+    {{"time": "11:30 AM", "task": "Remove chicken from fridge to temper"}}
+  ],
+  "tips": ["One pro tip relevant to this menu"]
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1800,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=30,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        sched_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_cook_ahead_schedule AI failed: {e}")
+        return ("😕 Sikuweza kutengeneza ratiba. Jaribu tena!" if sw
+                else "😕 Couldn't generate the schedule. Please try again!")
+
+    # Save to hosting_events for reference
+    try:
+        supabase.table("hosting_events").update(
+            {"cook_ahead_schedule": sched_data}
+        ).eq("id", event["id"]).execute()
+    except Exception as e:
+        log.error(f"cook_ahead save failed: {e}")
+
+    # Format output
+    date_display = event_date.strftime("%A, %d %B %Y")
+    if days_away == 0:
+        days_label = "— *today!*" if not sw else "— *leo!*"
+    elif days_away == 1:
+        days_label = "— *tomorrow*" if not sw else "— *kesho*"
+    else:
+        days_label = f"— *{days_away} days away*" if not sw else f"— *siku {days_away} zinazoenda*"
+
+    if sw:
+        lines = [
+            f"👨‍🍳 *Ratiba ya Kupika Mapema*",
+            f"📅 {date_display} {days_label}",
+            f"👥 Wageni: {guests} | 🎉 {occasion}",
+            "",
+        ]
+    else:
+        lines = [
+            f"👨‍🍳 *Cook-Ahead Schedule*",
+            f"📅 {date_display} {days_label}",
+            f"👥 {guests} guests | 🎉 {occasion}",
+            "",
+        ]
+
+    bucket_emoji = {
+        "3+ days before": "📦",
+        "day before": "🌙",
+        "morning of event": "🌅",
+        "1-2 hours before": "⏰",
+        "just before serving": "🍽️",
+    }
+
+    for bucket in sched_data.get("schedule", []):
+        bname = bucket.get("bucket", "")
+        emoji = bucket_emoji.get(bname, "🔪")
+        lines.append(f"{emoji} *{bname.upper()}*")
+        for task in bucket.get("tasks", []):
+            lines.append(f"\n• *{task.get('task', '')}*")
+            if task.get("duration"):
+                lines.append(f"  ⏱ {task['duration']}")
+            storage = task.get("storage", {})
+            if storage:
+                method = storage.get("method", "fridge")
+                container = storage.get("container", "")
+                keeps = storage.get("keeps", "")
+                tip = storage.get("tip", "")
+                method_icon = "🧊" if method == "freezer" else "❄️"
+                storage_line = f"  {method_icon} Store in *{container}* in the {method}"
+                if keeps:
+                    storage_line += f" — keeps {keeps}"
+                lines.append(storage_line)
+                if tip:
+                    lines.append(f"  💡 _{tip}_")
+        lines.append("")
+
+    # Day-of timeline
+    timeline = sched_data.get("day_of_timeline", [])
+    if timeline:
+        lines.append("📋 *DAY-OF TIMELINE*")
+        for entry in timeline:
+            lines.append(f"  {entry.get('time', '')} — {entry.get('task', '')}")
+        lines.append("")
+
+    # Pro tips
+    tips = sched_data.get("tips", [])
+    if tips:
+        lines.append("💡 *Pro tip:*")
+        for tip in tips:
+            lines.append(f"_{tip}_")
+        lines.append("")
+
+    lines.append("✅ _Schedule saved! Reply *hosting shopping list* for your scaled grocery list._")
     return "\n".join(lines)
 
 
@@ -3737,6 +4044,29 @@ Return ONLY valid JSON:
                 event_id = None
         if event_id:
             return generate_host_shopping_list(user, event_id)
+        return ("Panga karamu kwanza! Andika *ninataka kupanga karamu*." if lang == "sw"
+                else "Plan an event first! Type *I'm hosting* to start.")
+
+    # COOK-AHEAD SCHEDULE
+    if re.search(
+        r"cook.?ahead|cook ahead schedule|prep schedule|kupika mapema|ratiba.*kupika|prepara.*karamu",
+        m, re.IGNORECASE
+    ):
+        event_id = user.get("hosting_event_id")
+        if not event_id:
+            try:
+                ev_res = supabase.table("hosting_events").select("id").eq(
+                    "user_id", user_id
+                ).order("created_at", desc=True).limit(1).execute()
+                event_id = ev_res.data[0]["id"] if ev_res.data else None
+            except Exception:
+                event_id = None
+        if event_id:
+            try:
+                ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
+                return generate_cook_ahead_schedule(user, ev_res.data)
+            except Exception as e:
+                log.error(f"cook_ahead fetch failed: {e}")
         return ("Panga karamu kwanza! Andika *ninataka kupanga karamu*." if lang == "sw"
                 else "Plan an event first! Type *I'm hosting* to start.")
 
