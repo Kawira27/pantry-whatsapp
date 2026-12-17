@@ -99,7 +99,7 @@ TIER_LIMITS = {
         "photo_scans": 2,
         "ai_chef_chats": 3,
         "pantry_items": 20,
-        "saved_recipes": 5,
+        "saved_recipes": 20,
     },
     "premium": {
         "recipe_suggestions": 999,
@@ -251,6 +251,34 @@ def get_or_create_user(whatsapp_number: str, display_name: str = "") -> dict | N
 
 def update_user(user_id: str, data: dict):
     supabase.table("users").update(data).eq("id", user_id).execute()
+
+
+def get_user(user_id: str) -> dict | None:
+    try:
+        res = supabase.table("users").select("*").eq("id", user_id).execute()
+        return res.data[0] if res.data else None
+    except Exception as e:
+        log.warning(f"get_user failed: {e}")
+        return None
+
+
+def save_recipe_by_name(user_id: str, recipe_name: str, user_name: str = "Friend") -> str:
+    res = supabase.table("recipes").select("id, name").ilike("name", f"%{recipe_name.strip()}%").execute()
+    if not res.data:
+        return f"❌ Couldn't find *{recipe_name}*. Try the exact recipe name."
+    recipe = res.data[0]
+    existing = supabase.table("saved_recipes").select("id").eq("user_id", user_id).eq("recipe_id", recipe["id"]).execute()
+    if existing.data:
+        return f"⭐ *{recipe['name']}* is already in your saved recipes!"
+    supabase.table("saved_recipes").insert({"user_id": user_id, "recipe_id": recipe["id"]}).execute()
+    return (
+        f"💾 *{recipe['name']}* saved to your favourites, {user_name}!\n\n"
+        "Find it anytime by typing *saved*.\n\n"
+        "What would you like to do next?\n"
+        "🍳 *cook* — get another recipe\n"
+        "🛒 *shopping list* — top up your pantry\n"
+        "📅 *meal prep* — plan your week"
+    )
 
 
 def get_all_ingredient_names() -> list[str]:
@@ -473,9 +501,90 @@ def find_ingredient_by_name(name: str) -> dict | None:
     return None
 
 
+# ── Expiry defaults (days from purchase) ──────────────────────────────────────
+EXPIRY_MODIFIER_DAYS = {
+    "long life": 90, "uht": 90, "ultra heat": 90,
+    "fresh": 3, "raw": 2, "frozen": 90, "freeze": 90,
+    "dried": 365, "dry": 365, "canned": 365, "tinned": 365,
+    "tin": 365, "can": 365, "smoked": 14,
+    "cooked": 3, "leftover": 2, "ripe": 2, "unripe": 7,
+}
+
+EXPIRY_DEFAULTS_DAYS: dict[str, int] = {
+    "milk": 3, "maziwa": 3, "eggs": 21, "egg": 21, "mayai": 21,
+    "butter": 30, "siagi": 30, "ghee": 90, "cheese": 14,
+    "yoghurt": 7, "yogurt": 7, "cream": 5,
+    "chicken": 2, "kuku": 2, "beef": 2, "nyama": 2,
+    "mince": 2, "minced beef": 2, "pork": 2, "lamb": 2,
+    "fish": 1, "samaki": 1, "tilapia": 1, "prawns": 1,
+    "liver": 2, "ini": 2, "sausage": 5, "sausages": 5, "bacon": 7,
+    "tomatoes": 5, "tomato": 5, "nyanya": 5,
+    "onions": 30, "onion": 30, "vitunguu": 30,
+    "garlic": 30, "ginger": 21, "spinach": 3, "mchicha": 3,
+    "kale": 3, "sukuma wiki": 3, "cabbage": 7, "kabichi": 7,
+    "carrots": 14, "carrot": 14, "karoti": 14,
+    "potatoes": 21, "potato": 21, "viazi": 21,
+    "sweet potatoes": 14, "avocado": 4, "parachichi": 4,
+    "mango": 5, "embe": 5, "banana": 5, "ndizi": 5,
+    "lemon": 14, "ndimu": 14, "lime": 14,
+    "pepper": 7, "pilipili": 7, "courgette": 7, "aubergine": 7,
+    "mushrooms": 5, "mushroom": 5, "pumpkin": 30, "boga": 30,
+    "bread": 4, "mkate": 4, "rice": 180, "mchele": 180,
+    "maize flour": 90, "unga wa mahindi": 90, "flour": 90, "unga": 90,
+    "pasta": 365, "noodles": 365, "oats": 180, "chapati": 2,
+    "beans": 365, "maharagwe": 365, "lentils": 365, "dengu": 365,
+    "chickpeas": 365, "green grams": 365, "ndengu": 365, "peas": 365,
+    "cooking oil": 180, "oil": 180, "mafuta": 180,
+    "salt": 730, "chumvi": 730, "sugar": 730, "sukari": 730,
+    "tomato paste": 180, "coconut milk": 365,
+    "honey": 730, "asali": 730, "stock": 365,
+}
+
+def guess_expiry_days(name: str) -> int | None:
+    lower = name.lower().strip()
+    for mod, days in EXPIRY_MODIFIER_DAYS.items():
+        if mod in lower:
+            return days
+    if lower in EXPIRY_DEFAULTS_DAYS:
+        return EXPIRY_DEFAULTS_DAYS[lower]
+    for key, days in EXPIRY_DEFAULTS_DAYS.items():
+        if key in lower or lower in key:
+            return days
+    return None
+
+def expiry_label(expires_at) -> str:
+    if not expires_at:
+        return ""
+    from datetime import datetime, timezone
+    if isinstance(expires_at, str):
+        try:
+            expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except Exception:
+            return ""
+    now = datetime.now(timezone.utc)
+    days = (expires_at.date() - now.date()).days
+    if days < 0:
+        return "⚠️ expired"
+    if days == 0:
+        return "⚠️ expires today"
+    if days == 1:
+        return "⚠️ expires tomorrow"
+    if days <= 3:
+        return f"⚠️ expires in {days} days"
+    return f"expires ~{expires_at.strftime('%d %b')}"
+
+
 def add_ingredients(user_id: str, names: list[str]) -> tuple[list[str], list[str]]:
     added, not_found = [], []
     existing = get_pantry_names(user_id)
+    # Fetch user appliances once for freezer-aware expiry
+    user_row = get_user(user_id) or {}
+    has_freezer = "freezer" in (user_row.get("appliances") or [])
+    # Ingredients that get frozen expiry (90 days) if user has a freezer
+    FREEZER_ITEMS = {
+        "chicken", "beef", "lamb", "pork", "fish", "prawns", "shrimp",
+        "mince", "minced", "meat", "liver", "kidney", "sausage",
+    }
     for name in names:
         name = name.strip().lower()
         if not name:
@@ -487,10 +596,20 @@ def add_ingredients(user_id: str, names: list[str]) -> tuple[list[str], list[str
         if not ing:
             not_found.append(name)
             continue
-        supabase.table("user_pantry_items").insert({
-            "user_id": user_id,
-            "ingredient_id": ing["id"],
-        }).execute()
+        # Auto-set expiry from defaults
+        days = guess_expiry_days(name)
+        # If user has a freezer and this is a raw/freezable protein, extend to 90 days
+        if has_freezer and days is not None and days <= 3:
+            if any(fi in name for fi in FREEZER_ITEMS):
+                days = 90
+        expires_at = None
+        if days:
+            from datetime import datetime, timedelta, timezone
+            expires_at = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        row: dict = {"user_id": user_id, "ingredient_id": ing["id"]}
+        if expires_at:
+            row["expires_at"] = expires_at
+        supabase.table("user_pantry_items").insert(row).execute()
         added.append(ing["name"])
     return added, not_found
 
@@ -546,7 +665,7 @@ def find_matching_recipes(pantry_names: list[str], user: dict, meal_type: str = 
         "id, name, description, instructions, cuisine, meal_type, "
         "prep_time_minutes, cook_time_minutes, servings, difficulty, "
         "calories_per_serving, protein_g, carbs_g, fat_g, is_ai_generated, "
-        "avg_rating, rating_count, "
+        "avg_rating, rating_count, required_appliances, "
         "recipe_ingredients(ingredients(name))"
     )
     if meal_type:
@@ -560,9 +679,15 @@ def find_matching_recipes(pantry_names: list[str], user: dict, meal_type: str = 
     disliked = [d.lower() for d in (user.get("disliked_meals") or [])]
     preferred_cuisines = [c.lower() for c in (user.get("preferred_cuisines") or [])]
     open_to_cuisines = user.get("open_to_cuisines", True)
+    user_appliances = set(user.get("appliances") or [])
 
     matches = []
     for recipe in res.data:
+        # --- Appliance filter: skip recipes that need equipment the user doesn't have ---
+        required_appliances = recipe.get("required_appliances") or []
+        if required_appliances and not set(required_appliances).issubset(user_appliances):
+            continue
+
         required = []
         for ri in recipe.get("recipe_ingredients", []):
             ing = ri.get("ingredients")
@@ -593,33 +718,294 @@ def find_near_matches(pantry_names: list[str], user: dict, meal_type: str = None
     return [r for r in all_matches if len(r.get("missing", [])) > 0]
 
 
-def get_saved_recipes(user_id: str) -> list[str]:
-    res = (
-        supabase.table("saved_recipes")
-        .select("recipes(name)")
-        .eq("user_id", user_id)
-        .execute()
-    )
-    return [r["recipes"]["name"] for r in res.data if r.get("recipes")]
+# ── Cook History & Favourites ──────────────────────────────────────────────────
+
+INGREDIENT_CATEGORIES = {
+    "tomato": "🥦 Produce", "tomatoes": "🥦 Produce", "onion": "🥦 Produce",
+    "onions": "🥦 Produce", "garlic": "🥦 Produce", "ginger": "🥦 Produce",
+    "carrot": "🥦 Produce", "carrots": "🥦 Produce", "potato": "🥦 Produce",
+    "potatoes": "🥦 Produce", "spinach": "🥦 Produce", "kale": "🥦 Produce",
+    "sukuma wiki": "🥦 Produce", "cabbage": "🥦 Produce", "pepper": "🥦 Produce",
+    "peppers": "🥦 Produce", "chilli": "🥦 Produce", "lemon": "🥦 Produce",
+    "lime": "🥦 Produce", "banana": "🥦 Produce", "mango": "🥦 Produce",
+    "avocado": "🥦 Produce", "pumpkin": "🥦 Produce", "courgette": "🥦 Produce",
+    "aubergine": "🥦 Produce", "mushroom": "🥦 Produce", "mushrooms": "🥦 Produce",
+    "chicken": "🥩 Meat & Fish", "beef": "🥩 Meat & Fish", "pork": "🥩 Meat & Fish",
+    "lamb": "🥩 Meat & Fish", "fish": "🥩 Meat & Fish", "tilapia": "🥩 Meat & Fish",
+    "salmon": "🥩 Meat & Fish", "tuna": "🥩 Meat & Fish", "prawns": "🥩 Meat & Fish",
+    "shrimp": "🥩 Meat & Fish", "mince": "🥩 Meat & Fish", "sausage": "🥩 Meat & Fish",
+    "sausages": "🥩 Meat & Fish", "bacon": "🥩 Meat & Fish", "liver": "🥩 Meat & Fish",
+    "milk": "🥛 Dairy & Eggs", "eggs": "🥛 Dairy & Eggs", "egg": "🥛 Dairy & Eggs",
+    "butter": "🥛 Dairy & Eggs", "cheese": "🥛 Dairy & Eggs", "yoghurt": "🥛 Dairy & Eggs",
+    "yogurt": "🥛 Dairy & Eggs", "cream": "🥛 Dairy & Eggs", "ghee": "🥛 Dairy & Eggs",
+    "rice": "🌾 Grains & Staples", "ugali": "🌾 Grains & Staples",
+    "maize flour": "🌾 Grains & Staples", "flour": "🌾 Grains & Staples",
+    "bread": "🌾 Grains & Staples", "pasta": "🌾 Grains & Staples",
+    "noodles": "🌾 Grains & Staples", "oats": "🌾 Grains & Staples",
+    "chapati": "🌾 Grains & Staples", "semolina": "🌾 Grains & Staples",
+    "quinoa": "🌾 Grains & Staples",
+    "beans": "🫘 Legumes", "lentils": "🫘 Legumes", "chickpeas": "🫘 Legumes",
+    "peas": "🫘 Legumes", "green grams": "🫘 Legumes", "ndengu": "🫘 Legumes",
+    "kidney beans": "🫘 Legumes", "black beans": "🫘 Legumes",
+    "oil": "🫙 Pantry", "cooking oil": "🫙 Pantry", "salt": "🫙 Pantry",
+    "sugar": "🫙 Pantry", "cumin": "🫙 Pantry", "coriander": "🫙 Pantry",
+    "turmeric": "🫙 Pantry", "paprika": "🫙 Pantry", "cinnamon": "🫙 Pantry",
+    "cardamom": "🫙 Pantry", "stock": "🫙 Pantry", "tomato paste": "🫙 Pantry",
+    "soy sauce": "🫙 Pantry", "vinegar": "🫙 Pantry", "honey": "🫙 Pantry",
+    "coconut milk": "🫙 Pantry",
+}
+
+def categorise_ingredient(name: str) -> str:
+    lower = name.lower().strip()
+    for key, cat in INGREDIENT_CATEGORIES.items():
+        if key in lower or lower in key:
+            return cat
+    return "🛍️ Other"
 
 
-def save_recipe_by_name(user_id: str, recipe_name: str, user_name: str = "Friend") -> str:
-    res = supabase.table("recipes").select("id, name").ilike("name", f"%{recipe_name.strip()}%").execute()
-    if not res.data:
-        return f"❌ Couldn't find *{recipe_name}*. Try the exact recipe name."
-    recipe = res.data[0]
-    existing = supabase.table("saved_recipes").select("id").eq("user_id", user_id).eq("recipe_id", recipe["id"]).execute()
-    if existing.data:
-        return f"⭐ *{recipe['name']}* is already in your saved recipes!"
-    supabase.table("saved_recipes").insert({"user_id": user_id, "recipe_id": recipe["id"]}).execute()
-    return (
-        f"💾 *{recipe['name']}* saved to your favourites, {user_name}!\n\n"
-        "Find it anytime by typing *saved*.\n\n"
-        "What would you like to do next?\n"
-        "🍳 *cook* — get another recipe\n"
-        "🛒 *shopping list* — top up your pantry\n"
-        "📅 *meal prep* — plan your week"
-    )
+def get_saved_recipes(user_id: str) -> list[dict]:
+    try:
+        res = (
+            supabase.table("saved_recipes")
+            .select("id, title, meal_type, cuisine, is_favourite, cooked_at")
+            .eq("user_id", user_id)
+            .order("cooked_at", desc=True)
+            .execute()
+        )
+        return res.data or []
+    except Exception as e:
+        log.warning(f"get_saved_recipes failed: {e}")
+        return []
+
+
+def save_recipe_for_user(user_id: str, title: str, recipe_text: str,
+                          meal_type: str = None, cuisine: str = None,
+                          user: dict = None) -> str:
+    lang = (user or {}).get("language", "en")
+    name = (user or {}).get("full_name", "Friend")
+    allowed, limit_msg = check_limit(user or {"id": user_id}, "saved_recipes")
+    if not allowed:
+        return limit_msg
+    try:
+        existing = (supabase.table("saved_recipes")
+                    .select("id").eq("user_id", user_id)
+                    .ilike("title", title.strip()).execute())
+        if existing.data:
+            return (f"⭐ *{title}* is already in your saved recipes!"
+                    if lang == "en" else
+                    f"⭐ *{title}* tayari ipo kwenye mapishi yako!")
+        supabase.table("saved_recipes").insert({
+            "user_id": user_id, "title": title.strip(),
+            "recipe_text": recipe_text, "meal_type": meal_type, "cuisine": cuisine,
+        }).execute()
+    except Exception as e:
+        log.warning(f"save_recipe_for_user failed: {e}")
+        return ("❌ Could not save recipe. Try again." if lang == "en"
+                else "❌ Haikuweza kuhifadhi. Jaribu tena.")
+    if lang == "sw":
+        return (f"💾 *{title}* imehifadhiwa, {name}!\n\n"
+                "Pata wakati wowote kwa kuandika *mapishi yangu*.\n\n"
+                "🍳 *cook* — pata mapishi mengine\n"
+                "🛒 *orodha ya manunuzi* — panga manunuzi")
+    return (f"💾 *{title}* saved to your recipes, {name}!\n\n"
+            "Find it anytime by typing *my recipes*.\n\n"
+            "🍳 *cook* — get another recipe\n"
+            "🛒 *shopping list* — plan your shopping")
+
+
+def format_saved_recipes_list(recipes: list[dict], lang: str = "en") -> str:
+    if not recipes:
+        return ("⭐ No saved recipes yet.\n\nAfter getting a recipe, reply *save* to keep it."
+                if lang == "en" else
+                "⭐ Hamna mapishi yaliyohifadhiwa.\n\nBaada ya kupata mapishi, andika *hifadhi*.")
+    lines = ["📖 *Your Saved Recipes*\n" if lang == "en" else "📖 *Mapishi Yako*\n"]
+    for i, r in enumerate(recipes[:20], 1):
+        star = "⭐ " if r.get("is_favourite") else ""
+        meal = f" ({r['meal_type']})" if r.get("meal_type") else ""
+        lines.append(f"{i}. {star}{r['title']}{meal}")
+    lines += ["", ("Type *recipe 3* to see recipe #3, or *cook* for new suggestions."
+                   if lang == "en" else
+                   "Andika *mapishi 3* kuona mapishi #3, au *cook* kwa mapendekezo mapya.")]
+    return "\n".join(lines)
+
+
+def get_saved_recipe_by_number(user_id: str, number: int) -> dict | None:
+    try:
+        res = (supabase.table("saved_recipes").select("*")
+               .eq("user_id", user_id).order("cooked_at", desc=True).execute())
+        recipes = res.data or []
+        if 1 <= number <= len(recipes):
+            return recipes[number - 1]
+    except Exception as e:
+        log.warning(f"get_saved_recipe_by_number failed: {e}")
+    return None
+
+
+# ── Budget-Aware Cooking ───────────────────────────────────────────────────────
+
+def get_user_prices(user_id: str) -> dict:
+    """Return {ingredient_name_lower: {price, unit}} for a user."""
+    try:
+        res = (supabase.table("ingredient_prices")
+               .select("ingredient_name, price_ksh, unit")
+               .eq("user_id", user_id).execute())
+        return {r["ingredient_name"].lower(): {"price": float(r["price_ksh"]), "unit": r.get("unit", "unit")}
+                for r in (res.data or [])}
+    except Exception as e:
+        log.warning(f"get_user_prices failed: {e}")
+        return {}
+
+
+def set_user_price(user_id: str, ingredient: str, price: float, unit: str = "unit") -> str:
+    try:
+        supabase.table("ingredient_prices").upsert({
+            "user_id": user_id,
+            "ingredient_name": ingredient.lower().strip(),
+            "price_ksh": price,
+            "unit": unit,
+            "updated_at": "now()",
+        }, on_conflict="user_id,ingredient_name").execute()
+        return f"✅ Saved: *{ingredient}* = Ksh {price:.0f} per {unit}"
+    except Exception as e:
+        log.warning(f"set_user_price failed: {e}")
+        return "❌ Could not save price. Try again."
+
+
+def remove_user_price(user_id: str, ingredient: str) -> str:
+    try:
+        supabase.table("ingredient_prices").delete().eq("user_id", user_id).eq(
+            "ingredient_name", ingredient.lower().strip()).execute()
+        return f"✅ Removed price for *{ingredient}*."
+    except Exception as e:
+        log.warning(f"remove_user_price failed: {e}")
+        return "❌ Could not remove price. Try again."
+
+
+def format_my_prices(user_id: str, lang: str = "en") -> str:
+    prices = get_user_prices(user_id)
+    if not prices:
+        tip = ("No prices set yet.\n\nSet them with:\n"
+               "*price chicken 350* — Ksh 350 per unit\n"
+               "*price rice 120 kg* — Ksh 120/kg"
+               if lang == "en" else
+               "Hamna bei zilizowekwa.\n\nWeka kwa:\n"
+               "*bei kuku 350* — Ksh 350 kwa kila kipande")
+        return f"💰 *My Ingredient Prices*\n\n{tip}"
+    header = "💰 *My Ingredient Prices*\n" if lang == "en" else "💰 *Bei Zangu*\n"
+    lines = [header]
+    for n, info in sorted(prices.items()):
+        lines.append(f"  • {n.title()} — Ksh {info['price']:.0f}/{info['unit']}")
+    lines += ["", ("Update: *price chicken 400* | Remove: *remove price chicken*"
+                   if lang == "en" else
+                   "Badilisha: *bei kuku 400* | Ondoa: *ondoa bei kuku*")]
+    return "\n".join(lines)
+
+
+def budget_cook_prompt(budget: float, pantry_names: list[str], user: dict) -> str:
+    """Ask Claude to suggest a recipe within the given budget."""
+    user_id = user["id"]
+    lang = user.get("language", "en")
+    prices = get_user_prices(user_id)
+
+    if prices:
+        price_lines = "\n".join(
+            f"- {n.title()}: Ksh {v['price']:.0f} per {v['unit']}" for n, v in prices.items())
+        price_context = (
+            f"The user has set these ingredient prices (Kenyan market):\n{price_lines}\n"
+            "Use these prices to estimate cost. For missing ingredients, estimate based on "
+            "typical Nairobi market prices.")
+    else:
+        price_context = (
+            "The user hasn't set custom prices. Estimate using typical Nairobi market prices "
+            "(chicken breast ~Ksh 350/kg, rice ~Ksh 120/kg, tomatoes ~Ksh 50/kg, "
+            "onions ~Ksh 60/kg, cooking oil ~Ksh 200/litre, eggs ~Ksh 15 each).")
+
+    pantry_str = ", ".join(pantry_names) if pantry_names else "nothing specific"
+    lang_instruction = "Reply in Swahili." if lang == "sw" else "Reply in English."
+
+    # Build cooking equipment context
+    cooking_method = user.get("cooking_method") or "gas"
+    appliances = user.get("appliances") or []
+    method_labels = {
+        "gas": "a gas cooker", "electric": "an electric cooker/hotplate",
+        "jiko": "a charcoal jiko", "mixed": "a gas cooker and charcoal jiko",
+    }
+    method_desc = method_labels.get(cooking_method, "a gas cooker")
+    if appliances:
+        appliance_labels = {
+            "freezer": "freezer", "oven": "oven", "blender": "blender",
+            "microwave": "microwave", "air_fryer": "air fryer",
+            "pressure_cooker": "pressure cooker", "outdoor_jiko": "outdoor charcoal jiko",
+        }
+        appliance_list = ", ".join(appliance_labels.get(a, a) for a in appliances)
+        equip_context = f"Cooks on {method_desc}, also has: {appliance_list}."
+    else:
+        equip_context = f"Cooks on {method_desc} only, no special appliances."
+
+    prompt = f"""You are a helpful Kenyan cooking assistant. The user wants to cook a meal within Ksh {budget:.0f}.
+
+Their pantry: {pantry_str}
+
+{price_context}
+
+Cooking equipment: {equip_context}
+Only suggest techniques their equipment supports (no oven baking without an oven, etc.).
+
+Suggest ONE practical, delicious recipe that fits within Ksh {budget:.0f} for a family of 4, uses Kenyan market ingredients, and prioritises what they already have.
+
+Format:
+🍽️ **[Recipe Name]**
+_[Brief description]_
+
+**Ingredients** (estimated cost):
+- [Ingredient]: [qty] — Ksh [cost]
+**Total estimated cost: Ksh [X]**
+
+**Instructions:**
+1. [Step]
+...
+
+💡 **Budget tip:** [One money-saving tip]
+
+{lang_instruction}"""
+
+    try:
+        import anthropic as _anthropic
+        client = _anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        resp = client.messages.create(
+            model="claude-opus-4-5",
+            max_tokens=1200,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        recipe_text = resp.content[0].text.strip()
+        # Derive a title from the first line (e.g. "🍽️ **Rice and Beans**")
+        first_line = recipe_text.splitlines()[0] if recipe_text else ""
+        title_clean = re.sub(r"[🍽️*_]", "", first_line).strip() or f"Budget Recipe (Ksh {budget:.0f})"
+        # Store for *save* trigger
+        update_user(user_id, {
+            "last_recipe_title": title_clean,
+            "last_recipe_text": recipe_text,
+            "last_recipe_meal_type": None,
+            "last_recipe_cuisine": "Kenyan",
+        })
+        # Inject deep fry tip if applicable
+        fry_tip = ""
+        if re.search(r"deep.?fry|fry in.{0,15}oil|heat oil.{0,30}fry|fry until.{0,30}golden", recipe_text.lower()):
+            fry_tip = (
+                "\n\n💡 *No thermometer? Test your oil:* Dip the handle of a wooden spoon in — "
+                "steady bubbles around it means it's ready. 🥢"
+                if lang == "en" else
+                "\n\n💡 *Jua mafuta yako yako tayari:* Tia upande wa kijiti cha mti ndani — "
+                "mapovu yanazunguka inamaanisha mafuta yako tayari. 🥢"
+            )
+        save_prompt = ("\n\n💾 Reply *save* to keep this recipe, or *cook* for more ideas."
+                       if lang == "en" else
+                       "\n\n💾 Andika *hifadhi* kuweka mapishi haya, au *cook* kwa zaidi.")
+        return recipe_text + fry_tip + save_prompt
+    except Exception as e:
+        log.error(f"budget_cook_prompt failed: {e}")
+        return ("❌ Could not generate a budget recipe right now. Try again shortly."
+                if lang == "en" else "❌ Haikuweza kupata mapishi. Jaribu tena.")
 
 
 def log_message(user_id: str, direction: str, body: str):
@@ -691,6 +1077,23 @@ def format_recipe(recipe: dict, show_nutrition: bool = True, lang: str = "en") -
                 lines.append(f"  {n}. {s}")
         lines.append("")
 
+    # Practical cooking tips based on method
+    instructions_lower = (recipe.get("instructions") or "").lower()
+    if re.search(r"deep.?fry|deep fry|fry in.{0,15}oil|fry until.{0,30}golden|heat oil.{0,30}fry", instructions_lower):
+        if lang == "sw":
+            lines.append(
+                "💡 *Jinsi ya kujua mafuta yako yako tayari (bila thermometer):*\n"
+                "  Chukua upande wa kijiti cha mti na tia ndani ya mafuta — kama mapovu "
+                "yanaanza kuzunguka kijiti, mafuta yako tayari kupika. 🥢"
+            )
+        else:
+            lines.append(
+                "💡 *No thermometer? Here's how to test your oil is ready:*\n"
+                "  Dip the handle end of a wooden spoon into the oil — if bubbles form "
+                "steadily around it, the oil is hot enough to fry. 🥢"
+            )
+        lines.append("")
+
     if show_nutrition and recipe.get("calories_per_serving"):
         lines.append("📊 *Nutrition (per serving):*")
         nutrition = []
@@ -729,33 +1132,1380 @@ def format_recipe_with_followup(recipe: dict, user_id: str, missing: list = None
         lines.append(f"⚠️ *Your pantry is missing:* {', '.join(missing)}")
         lines.append("_You can still try the recipe or grab these on your next shop!_")
         lines.append("")
-    lines.append(format_recipe(recipe, lang=lang))
+    recipe_text = format_recipe(recipe, lang=lang)
+    lines.append(recipe_text)
     update_user(user_id, {
         "last_suggested_recipe_id": str(recipe["id"]),
         "last_suggested_recipe_name": recipe["name"],
+        "last_recipe_text": recipe_text,
+        "last_recipe_title": recipe.get("name", ""),
+        "last_recipe_meal_type": recipe.get("meal_type"),
+        "last_recipe_cuisine": recipe.get("cuisine"),
         "awaiting_cooking_confirmation": True,
     })
     lines.append("")
     lines.append(cooking_followup(recipe["name"], lang))
+    # Invite to save
+    if lang == "sw":
+        lines.append("\n💾 Penda kuhifadhi mapishi haya? Andika *hifadhi*.")
+    else:
+        lines.append("\n💾 Want to save this recipe? Reply *save*.")
     return "\n".join(lines)
 
 
+# ── Meal Planning ─────────────────────────────────────────────────────────────
+
+DAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+DAYS_SW = ["Jumatatu", "Jumanne", "Jumatano", "Alhamisi", "Ijumaa", "Jumamosi", "Jumapili"]
+DAY_EMOJIS = {"breakfast": "🌅", "lunch": "☀️", "dinner": "🌙"}
+
+
+def get_week_start() -> str:
+    from datetime import date, timedelta
+    today = date.today()
+    return (today - timedelta(days=today.weekday())).isoformat()
+
+
+def get_active_meal_plan(user_id: str) -> dict | None:
+    try:
+        week_start = get_week_start()
+        res = supabase.table("meal_plans").select("*").eq("user_id", user_id)\
+            .eq("week_start", week_start).eq("status", "active").execute()
+        if not res.data:
+            return None
+        plan = res.data[0]
+        items_res = supabase.table("meal_plan_items").select("*")\
+            .eq("meal_plan_id", plan["id"]).order("day_of_week").execute()
+        plan["items"] = items_res.data or []
+        return plan
+    except Exception as e:
+        log.warning(f"get_active_meal_plan failed: {e}")
+        return None
+
+
+def create_meal_plan_row(user_id: str) -> dict:
+    week_start = get_week_start()
+    res = supabase.table("meal_plans").upsert(
+        {"user_id": user_id, "week_start": week_start, "status": "active"},
+        on_conflict="user_id,week_start"
+    ).execute()
+    plan = res.data[0]
+    plan["items"] = []
+    return plan
+
+
+def set_meal_plan_item(plan_id: str, user_id: str, day: int, meal_type: str,
+                       recipe_name: str, recipe_id: str = None, recipe_text: str = None):
+    supabase.table("meal_plan_items").upsert({
+        "meal_plan_id": plan_id, "user_id": user_id,
+        "day_of_week": day, "meal_type": meal_type,
+        "recipe_name": recipe_name, "recipe_id": recipe_id,
+        "recipe_text": recipe_text, "is_custom": recipe_id is None,
+    }, on_conflict="meal_plan_id,day_of_week,meal_type").execute()
+
+
 def generate_meal_plan(user: dict, pantry_names: list[str]) -> str:
-    meal_types = ["breakfast", "lunch", "dinner"]
-    days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-    lines = ["📅 *Your Weekly Meal Plan*", ""]
-    for day in days:
-        lines.append(f"*{day}*")
-        for mt in meal_types:
-            matches = find_matching_recipes(pantry_names, user, meal_type=mt)
+    user_id = user["id"]
+    lang = user.get("language", "en")
+    planned_meals = user.get("planned_meals") or ["dinner"]
+    plan = create_meal_plan_row(user_id)
+    plan_id = plan["id"]
+    days_label = DAYS_SW if lang == "sw" else DAYS_EN
+    lines = [f"📅 *{'Ratiba ya Wiki' if lang == 'sw' else 'Your Week Plan'}*", ""]
+    for day_idx, day_name in enumerate(days_label):
+        day_lines = [f"*{day_name}*"]
+        for meal_type in ["breakfast", "lunch", "dinner"]:
+            if meal_type not in planned_meals:
+                continue
+            matches = find_matching_recipes(pantry_names, user, meal_type=meal_type)
+            emoji = DAY_EMOJIS[meal_type]
             if matches:
-                recipe = random.choice(matches)
-                emoji = "🌅" if mt == "breakfast" else "☀️" if mt == "lunch" else "🌙"
-                lines.append(f"  {emoji} {recipe['name']}")
+                recipe = random.choice(matches[:5])
+                set_meal_plan_item(plan_id, user_id, day_idx, meal_type,
+                                   recipe["name"], recipe_id=recipe["id"])
+                day_lines.append(f"  {emoji} {recipe['name']}")
             else:
-                lines.append(f"  _(no {mt} match)_")
+                day_lines.append(f"  {emoji} _({'hakuna' if lang == 'sw' else 'no match'})_")
+        lines += day_lines
         lines.append("")
-    lines.append("💡 Add more ingredients to unlock more recipes!")
+    if lang == "sw":
+        lines += ["💡 Andika *badilisha [siku] [chakula] [mapishi]* kubadilisha.",
+                  "🛒 Andika *orodha ya ununuzi* kuona unahitaji kununua nini."]
+    else:
+        lines += ["💡 Type *change [day] [meal] [recipe name]* to swap any meal.",
+                  "🛒 Type *shopping list* to see what you need to buy."]
+    return "\n".join(lines)
+
+
+def format_meal_plan(plan: dict, lang: str = "en") -> str:
+    items = plan.get("items", [])
+    if not items:
+        return ("📅 Ratiba yako iko tupu. Andika *panga wiki* kuanza."
+                if lang == "sw" else
+                "📅 Your meal plan is empty. Type *plan my week* to get started.")
+    by_day: dict[int, list] = {}
+    for item in items:
+        by_day.setdefault(item["day_of_week"], []).append(item)
+    days_label = DAYS_SW if lang == "sw" else DAYS_EN
+    week_title = "Ratiba ya Wiki Hii" if lang == "sw" else "This Week's Plan"
+    lines = [f"📅 *{week_title}*", ""]
+    order = ["breakfast", "lunch", "dinner"]
+    for day_idx in range(7):
+        day_items = by_day.get(day_idx, [])
+        if not day_items:
+            continue
+        lines.append(f"*{days_label[day_idx]}*")
+        for item in sorted(day_items, key=lambda x: order.index(x["meal_type"]) if x["meal_type"] in order else 9):
+            emoji = DAY_EMOJIS.get(item["meal_type"], "🍽️")
+            lines.append(f"  {emoji} {item['recipe_name']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ── Shopping List (per-item table) ─────────────────────────────────────────────
+
+def get_shopping_list_items(user_id: str, status: str = "pending") -> list[dict]:
+    try:
+        res = supabase.table("shopping_list_items").select("*")\
+            .eq("user_id", user_id).eq("status", status).order("added_at").execute()
+        return res.data or []
+    except Exception as e:
+        log.warning(f"get_shopping_list_items failed: {e}")
+        return []
+
+
+def add_to_shopping_list(user_id: str, items: list[str],
+                         source: str = "manual", source_name: str = None) -> int:
+    existing_res = supabase.table("shopping_list_items").select("ingredient_name")\
+        .eq("user_id", user_id).eq("status", "pending").execute()
+    existing = {r["ingredient_name"].lower() for r in (existing_res.data or [])}
+    rows = [{"user_id": user_id, "ingredient_name": item,
+              "source": source, "source_name": source_name, "status": "pending"}
+            for item in items if item.lower() not in existing]
+    if rows:
+        supabase.table("shopping_list_items").insert(rows).execute()
+    return len(rows)
+
+
+def mark_shopping_items_bought(user_id: str, item_names: list[str]) -> int:
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    count = 0
+    for name in item_names:
+        res = supabase.table("shopping_list_items")\
+            .update({"status": "bought", "bought_at": now})\
+            .eq("user_id", user_id).eq("status", "pending")\
+            .ilike("ingredient_name", f"%{name}%").execute()
+        count += len(res.data or [])
+    return count
+
+
+def generate_shopping_list_from_plan(user_id: str, user: dict) -> str:
+    lang = user.get("language", "en")
+    plan = get_active_meal_plan(user_id)
+    if not plan or not plan.get("items"):
+        return ("📅 Huna ratiba ya wiki. Andika *panga wiki* kwanza."
+                if lang == "sw" else
+                "📅 No meal plan found. Type *plan my week* first.")
+    pantry = set(p.lower() for p in get_household_pantry_names(user))
+    needed: dict[str, str] = {}
+    for item in plan["items"]:
+        recipe_id = item.get("recipe_id")
+        if not recipe_id:
+            continue
+        try:
+            res = supabase.table("recipe_ingredients").select("ingredients(name)")\
+                .eq("recipe_id", recipe_id).execute()
+            for ri in (res.data or []):
+                ing = ri.get("ingredients")
+                if ing and ing.get("name"):
+                    name = ing["name"]
+                    if name.lower() not in pantry:
+                        needed[name] = item["recipe_name"]
+        except Exception as e:
+            log.warning(f"generate_shopping_list_from_plan: {e}")
+    if not needed:
+        return ("✅ Pantry yako inakidhi ratiba yako ya wiki!\n_Hakuna kitu cha kununua._"
+                if lang == "sw" else
+                "✅ Your pantry covers your whole meal plan!\n_Nothing to buy._")
+    add_to_shopping_list(user_id, list(needed.keys()), source="meal_plan", source_name="Week plan")
+    grouped: dict[str, list[str]] = {}
+    for ing in needed:
+        grouped.setdefault(categorise_ingredient(ing), []).append(ing)
+    lines = [f"🛒 *{'Orodha ya Ununuzi' if lang == 'sw' else 'Shopping List'}*",
+             f"_{'Kutoka ratiba ya wiki' if lang == 'sw' else 'From your meal plan'}_", ""]
+    for cat in sorted(grouped.keys()):
+        lines.append(f"*{cat}*")
+        lines += [f"  • {i}" for i in sorted(grouped[cat])]
+        lines.append("")
+    if lang == "sw":
+        lines += ["📸 Piga picha ya risiti baada ya kununua — nitasasisha pantry yako!"]
+    else:
+        lines += ["📸 Send a photo of your receipt after shopping — I'll update your pantry automatically!"]
+    return "\n".join(lines)
+
+
+def format_shopping_list_status(user_id: str, lang: str = "en") -> str:
+    items = get_shopping_list_items(user_id, status="pending")
+    if not items:
+        return ("🛒 Orodha yako ya ununuzi iko tupu.\n_Andika *ongeza [kitu]* kuongeza._"
+                if lang == "sw" else
+                "🛒 Your shopping list is empty.\n_Type *add [item] to list* to add something._")
+    grouped: dict[str, list] = {}
+    for item in items:
+        grouped.setdefault(categorise_ingredient(item["ingredient_name"]), []).append(item)
+    lines = [f"🛒 *{'Orodha ya Ununuzi' if lang == 'sw' else 'Shopping List'}*", ""]
+    for cat in sorted(grouped.keys()):
+        lines.append(f"*{cat}*")
+        for item in grouped[cat]:
+            src = f" _(from {item['source_name']})_" if item.get("source_name") else ""
+            lines.append(f"  • {item['ingredient_name']}{src}")
+        lines.append("")
+    total = len(items)
+    if lang == "sw":
+        lines += [f"_{total} vitu_ • Piga picha ya risiti au andika *nimemaliza* 📸"]
+    else:
+        lines += [f"_{total} items_ • Send a receipt photo or type *done shopping* 📸"]
+    return "\n".join(lines)
+
+
+# ── Daily Cook mood flow ────────────────────────────────────────────────────────
+
+def detect_meal_time(eat_hour: int) -> str:
+    if 5 <= eat_hour < 11:
+        return "breakfast"
+    elif 11 <= eat_hour < 15:
+        return "lunch"
+    else:
+        return "dinner"
+
+
+def handle_mood_query(user: dict, mood_raw: str, meal_type: str = None) -> str:
+    from datetime import datetime, timezone
+    user_id = user["id"]
+    lang = user.get("language", "en")
+    pantry = get_household_pantry_names(user)
+    if not meal_type:
+        eat_hour = (datetime.now(timezone.utc).hour + 3) % 24
+        meal_type = detect_meal_time(eat_hour)
+    m = mood_raw.lower().strip()
+    if any(w in m for w in ["light", "healthy", "fresh", "nyepesi", "salad", "soup"]):
+        mood = "light"
+    elif any(w in m for w in ["hearty", "heavy", "filling", "stew", "ugali", "nzito"]):
+        mood = "hearty"
+        if meal_type == "breakfast":
+            meal_type = "lunch"
+    elif any(w in m for w in ["quick", "fast", "easy", "haraka", "rahisi"]):
+        mood = "quick"
+    elif any(w in m for w in ["different", "new", "tofauti", "nyingine"]):
+        mood = "different"
+    else:
+        mood = "surprise"
+    matches = find_matching_recipes(pantry, user, meal_type=meal_type)
+    if mood == "quick":
+        matches = [r for r in matches
+                   if (r.get("cook_time_minutes") or 60) + (r.get("prep_time_minutes") or 0) <= 30] or matches
+    elif mood == "light":
+        matches = [r for r in matches if (r.get("calories_per_serving") or 500) < 400] or matches
+    elif mood == "different":
+        preferred = [c.lower() for c in (user.get("preferred_cuisines") or [])]
+        matches = [r for r in matches if (r.get("cuisine") or "").lower() not in preferred] or matches
+    if not matches:
+        matches = find_near_matches(pantry, user, meal_type=meal_type)
+    if not matches:
+        return ("😕 Pantry yako haina vitu vya kutosha sasa hivi.\n\n"
+                "Andika *ongeza [vitu]* kuongeza pantry yako."
+                if lang == "sw" else
+                f"😕 Your pantry doesn't have enough for {meal_type} right now.\n\n"
+                "Type *add [items]* to stock up.")
+    recipe = random.choice(matches[:3])
+    update_user(user_id, {"awaiting_mood_response": False, "mood_meal_type": None})
+    return format_recipe_with_followup(recipe, user_id, missing=recipe.get("missing"), lang=lang)
+
+
+# ── Hosting / Party Planning ───────────────────────────────────────────────────
+
+HOSTING_STEPS = {
+    1: "occasion",
+    2: "guest_count",
+    3: "budget",
+    4: "dietary",
+    5: "meal_types",
+}
+
+def start_hosting_flow(user: dict) -> str:
+    """Kick off hosting flow — create a draft event row and ask step 1."""
+    user_id = user["id"]
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+
+    # Create a fresh draft hosting event
+    try:
+        res = supabase.table("hosting_events").insert({
+            "user_id": user_id,
+            "status": "planning",
+        }).execute()
+        event_id = res.data[0]["id"]
+    except Exception as e:
+        log.error(f"start_hosting_flow insert failed: {e}")
+        return ("😕 Hitilafu imetokea. Jaribu tena." if sw
+                else "😕 Something went wrong starting the hosting planner. Try again!")
+
+    update_user(user_id, {"hosting_step": 1, "hosting_event_id": str(event_id)})
+
+    if sw:
+        return (
+            "🥳 *Tunapanga karamu!*\n\n"
+            "Niambie kuhusu tukio lako.\n\n"
+            "1️⃣ *Ni tukio gani?*\n"
+            "_(mfano: Krismasi, harusi, birthday, Sunday roast, kawaida tu...)_"
+        )
+    return (
+        "🥳 *Let's plan your hosting!*\n\n"
+        "Tell me about your event.\n\n"
+        "1️⃣ *What's the occasion?*\n"
+        "_(e.g. Christmas, birthday, house party, random Sunday, office lunch...)_"
+    )
+
+
+def handle_hosting_state(user: dict, msg: str) -> str:
+    """State machine for the hosting setup conversation."""
+    user_id = user["id"]
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    step = user.get("hosting_step", 1)
+    event_id = user.get("hosting_event_id")
+    m = msg.strip()
+
+    if not event_id:
+        update_user(user_id, {"hosting_step": None})
+        return start_hosting_flow(user)
+
+    # ── STEP 1: Occasion ───────────────────────────────────────────────────────
+    if step == 1:
+        supabase.table("hosting_events").update({"occasion": m}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 2})
+        if sw:
+            return (
+                "👌 *" + m + "*! 🎉\n\n"
+                "2️⃣ *Tarehe ya tukio ni lini?*\n"
+                "_(mfano: Desemba 25, Jumamosi ijayo, leo, kesho...)_"
+            )
+        return (
+            "👌 *" + m + "*! 🎉\n\n"
+            "2️⃣ *When is the event?*\n"
+            "_(e.g. December 25, this Saturday, today, tomorrow...)_"
+        )
+
+    # ── STEP 2: Event date ─────────────────────────────────────────────────────
+    if step == 2:
+        from datetime import datetime, date, timedelta
+        ml = m.lower().strip()
+        event_date: date | None = None
+
+        # Parse common patterns
+        today = date.today()
+        if re.search(r"leo|today", ml):
+            event_date = today
+        elif re.search(r"kesho|tomorrow", ml):
+            event_date = today + timedelta(days=1)
+        elif re.search(r"jumatatu|monday", ml):
+            days_ahead = (0 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumanne|tuesday", ml):
+            days_ahead = (1 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumatano|wednesday", ml):
+            days_ahead = (2 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"alhamisi|thursday", ml):
+            days_ahead = (3 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"ijumaa|friday", ml):
+            days_ahead = (4 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumamosi|saturday", ml):
+            days_ahead = (5 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        elif re.search(r"jumapili|sunday", ml):
+            days_ahead = (6 - today.weekday()) % 7 or 7
+            event_date = today + timedelta(days=days_ahead)
+        else:
+            # Try numeric date formats: 25/12, 25 Dec, Dec 25, 2026-12-25
+            for fmt in ("%d/%m/%Y", "%d/%m", "%d %B %Y", "%d %B", "%B %d %Y",
+                        "%B %d", "%Y-%m-%d", "%d-%m-%Y"):
+                try:
+                    parsed = datetime.strptime(m.strip(), fmt)
+                    event_date = parsed.replace(
+                        year=today.year if parsed.year == 1900 else parsed.year
+                    ).date()
+                    break
+                except ValueError:
+                    continue
+            # Also try abbreviated months: 25 Dec, 25 Dec 2026
+            if not event_date:
+                hit = re.search(
+                    r"(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+                    r"|januari|februari|machi|aprili|mei|juni|julai|agosti|septemba|oktoba|novemba|desemba)",
+                    ml
+                )
+                if hit:
+                    month_map = {
+                        "jan": 1, "januari": 1, "feb": 2, "februari": 2,
+                        "mar": 3, "machi": 3, "apr": 4, "aprili": 4,
+                        "may": 5, "mei": 5, "jun": 6, "juni": 6,
+                        "jul": 7, "julai": 7, "aug": 8, "agosti": 8,
+                        "sep": 9, "septemba": 9, "oct": 10, "oktoba": 10,
+                        "nov": 11, "novemba": 11, "dec": 12, "desemba": 12,
+                    }
+                    day = int(hit.group(1))
+                    month = month_map.get(hit.group(2)[:3].lower(), 0) or month_map.get(hit.group(2).lower(), 0)
+                    if month:
+                        yr = today.year if date(today.year, month, day) >= today else today.year + 1
+                        try:
+                            event_date = date(yr, month, day)
+                        except ValueError:
+                            pass
+
+        if not event_date:
+            return ("Samahani, sikuelewa tarehe. Jaribu kama *Desemba 25* au *Jumamosi*." if sw
+                    else "Sorry, I didn't catch that date. Try something like *December 25* or *this Saturday*.")
+
+        date_str = event_date.isoformat()
+        days_away = (event_date - today).days
+        supabase.table("hosting_events").update({"event_date": date_str}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 3})
+
+        if days_away == 0:
+            days_label = "leo!" if sw else "today!"
+        elif days_away == 1:
+            days_label = "kesho!" if sw else "tomorrow!"
+        else:
+            days_label = f"siku {days_away} zinazoenda!" if sw else f"in {days_away} days!"
+
+        date_display = event_date.strftime("%A, %d %B %Y")
+        if sw:
+            return (
+                f"📅 *{date_display}* — {days_label}\n\n"
+                "3️⃣ *Wageni wangapi unatarajia?*\n"
+                "_(Andika nambari tu, mfano: 20)_"
+            )
+        return (
+            f"📅 *{date_display}* — {days_label}\n\n"
+            "3️⃣ *How many guests are you expecting?*\n"
+            "_(Just the number, e.g. 20)_"
+        )
+
+    # ── STEP 3: Guest count ────────────────────────────────────────────────────
+    if step == 3:
+        nums = re.findall(r"\d+", m)
+        if not nums:
+            return ("Samahani, ninahitaji nambari tu. Wageni wangapi?" if sw
+                    else "I need a number — how many guests?")
+        count = int(nums[0])
+        supabase.table("hosting_events").update({"guest_count": count}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 4})
+        if sw:
+            return (
+                f"✅ *Wageni {count}* — vizuri!\n\n"
+                "4️⃣ *Je, una bajeti?*\n"
+                "_(Andika kiasi kwa Ksh, mfano: *5000* au *500 kwa kichwa* — au andika *hapana* kuruka)_"
+            )
+        return (
+            f"✅ *{count} guests* — noted!\n\n"
+            "4️⃣ *Do you have a budget in mind?*\n"
+            "_(Enter amount in Ksh, e.g. *5000* or *500 per head* — or type *skip* to skip)_"
+        )
+
+    # ── STEP 4: Budget ─────────────────────────────────────────────────────────
+    if step == 4:
+        ml = m.lower()
+        if not re.search(r"skip|hapana|no budget|sijui", ml):
+            nums = re.findall(r"[\d,]+", m.replace(",", ""))
+            if nums:
+                amount = float(re.sub(r"[^\d.]", "", nums[0]))
+                b_type = "per_head" if re.search(r"per head|kwa kichwa|each|kila mtu", ml) else "total"
+                supabase.table("hosting_events").update(
+                    {"budget": amount, "budget_type": b_type}
+                ).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 5})
+        if sw:
+            return (
+                "5️⃣ *Je, kuna mahitaji maalum ya chakula kwa wageni wako?*\n"
+                "_(mfano: hakuna nyama ya nguruwe, mboga tu, wasio na gluten...)_\n\n"
+                "_Andika *hapana* kama hakuna_"
+            )
+        return (
+            "5️⃣ *Any dietary requirements for your guests?*\n"
+            "_(e.g. no pork, vegetarian options, gluten-free, halal...)_\n\n"
+            "_Type *none* if no restrictions_"
+        )
+
+    # ── STEP 5: Dietary ────────────────────────────────────────────────────────
+    if step == 5:
+        ml = m.lower()
+        dietary = None if re.search(r"^(none|no|hapana|nope|nothing|hakuna)$", ml) else m
+        supabase.table("hosting_events").update({"dietary_notes": dietary}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 6})
+        if sw:
+            return (
+                "6️⃣ *Unataka kupanga nini?* (chagua yote yanayofaa)\n\n"
+                "1️⃣ 🍹 Vinywaji & vitafunio\n"
+                "2️⃣ 🥗 Starter / saladi\n"
+                "3️⃣ 🍖 Mlo mkuu\n"
+                "4️⃣ 🍰 Dessert\n"
+                "5️⃣ 🍽️ Yote (kamili)\n\n"
+                "_Andika nambari, mfano: 1,3,4 au 5 kwa yote_"
+            )
+        return (
+            "6️⃣ *What do you want on the menu?* (pick all that apply)\n\n"
+            "1️⃣ 🍹 Drinks & snacks\n"
+            "2️⃣ 🥗 Starter / salad\n"
+            "3️⃣ 🍖 Main course\n"
+            "4️⃣ 🍰 Dessert\n"
+            "5️⃣ 🍽️ Full spread (everything)\n\n"
+            "_Type numbers e.g. 1,3,4 or 5 for everything_"
+        )
+
+    # ── STEP 6: Meal types → ask menu preference ──────────────────────────────
+    if step == 6:
+        meal_map = {
+            "1": "drinks_snacks", "2": "starter", "3": "main", "4": "dessert"
+        }
+        chosen_nums = re.findall(r"\d", m)
+        if "5" in chosen_nums:
+            meal_types = list(meal_map.values())
+        else:
+            meal_types = [meal_map[n] for n in chosen_nums if n in meal_map]
+        if not meal_types:
+            meal_types = ["main"]
+        supabase.table("hosting_events").update({"meal_types": meal_types}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": 7})
+        if sw:
+            return (
+                "7️⃣ *Una mpango wa menyu tayari?*\n\n"
+                "1️⃣ 🤖 Nipendekezee menyu kamili\n"
+                "2️⃣ 📝 Nina menyu yangu — nisaidie tu orodha ya ununuzi\n"
+                "3️⃣ 🔀 Nina baadhi ya vyakula — niongezee mengine\n"
+            )
+        return (
+            "7️⃣ *Do you already have a menu in mind?*\n\n"
+            "1️⃣ 🤖 Suggest a full menu for me\n"
+            "2️⃣ 📝 I have my menu — just help with the shopping list\n"
+            "3️⃣ 🔀 I have some dishes — suggest what to add\n"
+        )
+
+    # ── STEP 7: Menu mode choice ───────────────────────────────────────────────
+    if step == 7:
+        ml = m.lower()
+        if m == "1" or re.search(r"suggest|nipendekezee|full menu|kamili", ml):
+            mode = "suggest"
+            supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
+            update_user(user_id, {"hosting_step": None})
+            try:
+                ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
+                event = ev_res.data
+            except Exception as e:
+                log.error(f"hosting fetch failed: {e}")
+                return ("😕 Hitilafu. Jaribu tena." if sw else "😕 Something went wrong. Try again!")
+            return generate_host_menu(user, event)
+
+        elif m == "2" or re.search(r"nina menyu|my menu|own menu|nisaidie.*orodha|already have", ml):
+            mode = "own"
+            supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
+            update_user(user_id, {"hosting_step": 8})
+            if sw:
+                return (
+                    "📝 *Nzuri! Niambie menyu yako.*\n\n"
+                    "Orodhesha vyakula unavyopanga kupika:\n"
+                    "_(mfano: Pilau, Kachumbari, Chicken wings, Cake ya chokoleti)_"
+                )
+            return (
+                "📝 *Great! Tell me your menu.*\n\n"
+                "List the dishes you're planning to make:\n"
+                "_(e.g. Pilau, Kachumbari, Chicken wings, Chocolate cake)_"
+            )
+
+        elif m == "3" or re.search(r"baadhi|some dishes|partial|niongezee|add more|help.*complete", ml):
+            mode = "partial"
+            supabase.table("hosting_events").update({"menu_mode": mode}).eq("id", event_id).execute()
+            update_user(user_id, {"hosting_step": 8})
+            if sw:
+                return (
+                    "🔀 *Sawa! Niambie una nini tayari.*\n\n"
+                    "Niambie vyakula unavyovifahamu tayari:\n"
+                    "_(mfano: Nina pilau na kachumbari — ninahitaji starter na dessert)_"
+                )
+            return (
+                "🔀 *Sure! Tell me what you've already got.*\n\n"
+                "List the dishes you already have sorted:\n"
+                "_(e.g. I have pilau and kachumbari sorted — need a starter and dessert)_"
+            )
+        else:
+            return ("Chagua 1, 2 au 3." if sw else "Please choose 1, 2 or 3.")
+
+    # ── STEP 8: User's dishes (own or partial) ─────────────────────────────────
+    if step == 8:
+        supabase.table("hosting_events").update({"own_dishes": m}).eq("id", event_id).execute()
+        update_user(user_id, {"hosting_step": None})
+        try:
+            ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
+            event = ev_res.data
+        except Exception as e:
+            log.error(f"hosting fetch failed: {e}")
+            return ("😕 Hitilafu. Jaribu tena." if sw else "😕 Something went wrong. Try again!")
+        mode = event.get("menu_mode", "own")
+        if mode == "own":
+            return generate_host_shopping_list_from_dishes(user, event)
+        else:
+            return generate_host_menu_completion(user, event)
+
+    # Fallback — reset
+    update_user(user_id, {"hosting_step": None, "hosting_event_id": None})
+    return ("Tumeanza upya. Andika *ninataka kupanga karamu* kuanza." if sw
+            else "Let's start fresh. Type *I'm hosting* to begin.")
+
+
+def generate_host_menu(user: dict, event: dict) -> str:
+    """Call Claude to generate a full host menu scaled to guest count."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+    event_id = event["id"]
+
+    occasion = event.get("occasion") or "gathering"
+    guests = event.get("guest_count") or 10
+    dietary = event.get("dietary_notes") or "none"
+    meal_types = event.get("meal_types") or ["main"]
+    budget = event.get("budget")
+    budget_type = event.get("budget_type", "total")
+
+    meal_labels = {
+        "drinks_snacks": "drinks & snacks",
+        "starter": "starter / salad",
+        "main": "main course",
+        "dessert": "dessert",
+    }
+    meals_str = ", ".join(meal_labels.get(mt, mt) for mt in meal_types)
+
+    budget_str = ""
+    if budget:
+        if budget_type == "per_head":
+            budget_str = f"Budget: Ksh {budget:.0f} per person (total Ksh {budget * guests:.0f})"
+        else:
+            budget_str = f"Total budget: Ksh {budget:.0f} (Ksh {budget / guests:.0f} per head)"
+
+    prompt = f"""You are Tunapika, an AI kitchen assistant for the Kenyan/East African market.
+
+A user is planning to host and needs a complete menu. Generate a practical, delicious menu for their event.
+
+Event details:
+- Occasion: {occasion}
+- Number of guests: {guests}
+- Courses needed: {meals_str}
+- Dietary notes: {dietary}
+{budget_str}
+
+Rules:
+1. Suggest 2–3 options per course (guests have different tastes)
+2. Keep it realistic for a Kenyan home kitchen — no impossible equipment
+3. Include at least one crowd-pleaser per course
+4. If budget is set, keep dishes realistic within that budget
+5. Scale quantities to {guests} guests
+6. For each dish, give: dish name, brief description (1 line), and key ingredients needed (5–8 items max)
+7. Suggest a simple cook-ahead tip for any dish that can be prepped in advance
+
+Respond ONLY in this exact JSON format:
+{{
+  "menu_title": "...",
+  "courses": [
+    {{
+      "course": "drinks_snacks|starter|main|dessert",
+      "course_label": "Drinks & Snacks|Starter|Main Course|Dessert",
+      "dishes": [
+        {{
+          "name": "...",
+          "description": "...",
+          "key_ingredients": ["...", "..."],
+          "cook_ahead": "..."
+        }}
+      ]
+    }}
+  ],
+  "host_tip": "One overall hosting tip for this occasion"
+}}"""
+
+    if sw:
+        prompt += "\n\nRespond in Swahili where natural, but dish names can stay in their original language."
+
+    if not ANTHROPIC_API_KEY:
+        return ("😕 Huduma ya AI haipo sasa hivi." if sw
+                else "😕 AI service unavailable right now.")
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1800,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=30,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        menu_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_host_menu AI failed: {e}")
+        return ("😕 Sikuweza kutengeneza menyu. Jaribu tena!" if sw
+                else "😕 Couldn't generate the menu. Please try again!")
+
+    # Save generated menu to DB
+    try:
+        supabase.table("hosting_events").update({
+            "generated_menu": menu_data
+        }).eq("id", event_id).execute()
+    except Exception as e:
+        log.error(f"hosting_events menu save failed: {e}")
+
+    return format_host_menu(menu_data, event, user, lang)
+
+
+def format_host_menu(menu_data: dict, event: dict, user: dict, lang: str = "en") -> str:
+    """Format the generated host menu into a WhatsApp-friendly message."""
+    sw = lang == "sw"
+    guests = event.get("guest_count", 10)
+    occasion = event.get("occasion", "")
+    is_premium = user.get("tier") == "premium"
+
+    title = menu_data.get("menu_title", "Your Hosting Menu")
+    lines = [f"🎉 *{title}*", f"_{guests} guests" + (f" • {occasion}" if occasion else "") + "_", ""]
+
+    for course in menu_data.get("courses", []):
+        course_label = course.get("course_label", course.get("course", "").replace("_", " ").title())
+        lines.append(f"━━━ *{course_label}* ━━━")
+        for dish in course.get("dishes", []):
+            lines.append(f"\n🍽️ *{dish['name']}*")
+            lines.append(f"_{dish.get('description', '')}_")
+            ingredients = dish.get("key_ingredients", [])
+            if ingredients:
+                lines.append("Ingredients: " + ", ".join(ingredients))
+            cook_ahead = dish.get("cook_ahead", "")
+            if cook_ahead and cook_ahead.lower() not in ("none", "n/a", "-", ""):
+                lines.append(f"⏰ _Cook-ahead: {cook_ahead}_")
+        lines.append("")
+
+    host_tip = menu_data.get("host_tip", "")
+    if host_tip:
+        lines.append(f"💡 *Host tip:* _{host_tip}_")
+        lines.append("")
+
+    if is_premium:
+        lines.append("─────────────────────")
+        lines.append("What would you like to do next?\n"
+                     "🛒 *shopping list* — get a scaled list for all dishes\n"
+                     "✏️ *change [dish]* — swap any dish\n"
+                     "📋 *cook ahead schedule* — plan what to prep which day")
+    else:
+        lines.append("─────────────────────")
+        if sw:
+            lines.append("⭐ *Pata orodha ya ununuzi iliyopimwa kwa wageni wako na ratiba ya kupika — Premium Ksh 299/mwezi*")
+            lines.append("_Andika *upgrade* kuanza_")
+        else:
+            lines.append("⭐ *Get a fully scaled shopping list + cook-ahead schedule — Premium Ksh 299/month*")
+            lines.append("_Type *upgrade* to unlock_")
+
+    return "\n".join(lines)
+
+
+def generate_host_shopping_list_from_dishes(user: dict, event: dict) -> str:
+    """User provided their own full menu — go straight to scaled shopping list."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+    event_id = event["id"]
+    is_premium = user.get("tier") == "premium"
+    guests = event.get("guest_count", 10)
+    occasion = event.get("occasion", "gathering")
+    dietary = event.get("dietary_notes") or "none"
+    own_dishes = event.get("own_dishes", "")
+
+    if not is_premium:
+        if sw:
+            return (
+                f"📝 *Menyu yako:*\n_{own_dishes}_\n\n"
+                f"⭐ *Pata orodha ya ununuzi iliyopimwa kwa wageni {guests} — Premium Ksh 299/mwezi*\n"
+                "_Andika *upgrade* kuanza_"
+            )
+        return (
+            f"📝 *Your menu:*\n_{own_dishes}_\n\n"
+            f"⭐ *Get a fully scaled shopping list for {guests} guests — Premium Ksh 299/month*\n"
+            "_Type *upgrade* to unlock_"
+        )
+
+    prompt = f"""You are a smart kitchen assistant for the Kenyan/East African market.
+
+A user is hosting {guests} people for {occasion}.
+Dietary notes: {dietary}
+
+Their planned menu:
+{own_dishes}
+
+Your job:
+1. Identify all ingredients needed across ALL their dishes
+2. Scale quantities for {guests} guests
+3. Group by supermarket category: Proteins, Vegetables & Fruits, Dairy & Eggs, Grains & Starches, Spices & Condiments, Drinks, Other
+4. Flag anything that benefits from advance prep
+
+Respond ONLY in this exact JSON format:
+{{
+  "categories": [
+    {{
+      "name": "Proteins",
+      "items": [
+        {{"ingredient": "Chicken", "quantity": "3 kg", "note": "marinate night before"}}
+      ]
+    }}
+  ],
+  "pantry_check": ["salt", "oil", "sugar"],
+  "host_tip": "One practical tip for this specific menu"
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1200,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=25,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        list_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_host_shopping_list_from_dishes failed: {e}")
+        return ("😕 Sikuweza kutengeneza orodha. Jaribu tena!" if sw
+                else "😕 Couldn't generate the shopping list. Try again!")
+
+    # Save to shopping_list_items
+    items_to_insert = []
+    for cat in list_data.get("categories", []):
+        for item in cat.get("items", []):
+            items_to_insert.append({
+                "user_id": user_id,
+                "ingredient_name": item["ingredient"],
+                "quantity": item.get("quantity", ""),
+                "source": "hosting",
+                "source_name": occasion,
+                "status": "pending",
+            })
+    if items_to_insert:
+        try:
+            supabase.table("shopping_list_items").insert(items_to_insert).execute()
+        except Exception as e:
+            log.error(f"hosting own-menu shopping insert failed: {e}")
+
+    lines = [
+        f"🛒 *Shopping List for {guests} Guests*",
+        f"_{occasion}_",
+        f"📝 _Based on: {own_dishes[:80]}{'...' if len(own_dishes) > 80 else ''}_",
+        "",
+    ]
+    for cat in list_data.get("categories", []):
+        lines.append(f"*{cat['name']}*")
+        for item in cat.get("items", []):
+            note = f" _{item['note']}_" if item.get("note") else ""
+            lines.append(f"  • {item['ingredient']} — {item.get('quantity', '')}{note}")
+        lines.append("")
+    pantry_check = list_data.get("pantry_check", [])
+    if pantry_check:
+        lines.append(f"🏠 *Check pantry first:* {', '.join(pantry_check)}")
+        lines.append("")
+    host_tip = list_data.get("host_tip", "")
+    if host_tip:
+        lines.append(f"💡 *Tip:* _{host_tip}_")
+        lines.append("")
+    lines.append("✅ _List added to your shopping list — type *shopping list* to view anytime_")
+    return "\n".join(lines)
+
+
+def generate_host_menu_completion(user: dict, event: dict) -> str:
+    """User has some dishes — suggest what's missing to complete the spread."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+    event_id = event["id"]
+    is_premium = user.get("tier") == "premium"
+    guests = event.get("guest_count", 10)
+    occasion = event.get("occasion", "gathering")
+    dietary = event.get("dietary_notes") or "none"
+    own_dishes = event.get("own_dishes", "")
+    meal_types = event.get("meal_types") or ["main"]
+    meal_labels = {
+        "drinks_snacks": "drinks & snacks", "starter": "starter / salad",
+        "main": "main course", "dessert": "dessert",
+    }
+    meals_str = ", ".join(meal_labels.get(mt, mt) for mt in meal_types)
+
+    prompt = f"""You are Tunapika, an AI kitchen assistant for the Kenyan/East African market.
+
+A user is hosting {guests} people for {occasion}.
+They want these courses covered: {meals_str}
+Dietary notes: {dietary}
+
+What they already have sorted:
+{own_dishes}
+
+Your job:
+1. Identify which courses are already covered by their dishes
+2. Suggest 2 options for each MISSING course to complete the spread
+3. Keep suggestions complementary to what they already have
+4. Keep it practical for a Kenyan home kitchen
+
+Respond ONLY in this JSON format:
+{{
+  "already_covered": ["main"],
+  "suggestions": [
+    {{
+      "course": "dessert",
+      "course_label": "Dessert",
+      "dishes": [
+        {{
+          "name": "...",
+          "description": "...",
+          "key_ingredients": ["...", "..."],
+          "cook_ahead": "..."
+        }}
+      ]
+    }}
+  ],
+  "host_tip": "One tip that ties the whole menu together"
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1200,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=25,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        completion_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_host_menu_completion failed: {e}")
+        return ("😕 Sikuweza kukamilisha menyu. Jaribu tena!" if sw
+                else "😕 Couldn't complete the menu. Try again!")
+
+    already = completion_data.get("already_covered", [])
+    suggestions = completion_data.get("suggestions", [])
+    lines = [f"🎉 *Completing Your Menu for {guests} Guests*", f"_{occasion}_", ""]
+
+    if already:
+        already_labels = [meal_labels.get(c, c) for c in already]
+        lines.append(("✅ *Tayari una:* " if sw else "✅ *Already covered:* ") + ", ".join(already_labels))
+        lines.append(f"  _{own_dishes[:100]}{'...' if len(own_dishes) > 100 else ''}_")
+        lines.append("")
+
+    if suggestions:
+        lines.append("💡 *Mapendekezo ya kukamilisha menyu yako:*" if sw
+                     else "💡 *Suggestions to complete your spread:*")
+        lines.append("")
+        for course in suggestions:
+            lines.append(f"━━━ *{course.get('course_label', '')}* ━━━")
+            for dish in course.get("dishes", []):
+                lines.append(f"\n🍽️ *{dish['name']}*")
+                lines.append(f"_{dish.get('description', '')}_")
+                ings = dish.get("key_ingredients", [])
+                if ings:
+                    lines.append("Ingredients: " + ", ".join(ings))
+                ca = dish.get("cook_ahead", "")
+                if ca and ca.lower() not in ("none", "n/a", "-", ""):
+                    lines.append(f"⏰ _Cook-ahead: {ca}_")
+            lines.append("")
+
+    host_tip = completion_data.get("host_tip", "")
+    if host_tip:
+        lines.append(f"💡 *Host tip:* _{host_tip}_")
+        lines.append("")
+
+    # Save for shopping list later
+    try:
+        supabase.table("hosting_events").update({
+            "generated_menu": {"own_dishes": own_dishes, "courses": suggestions, "host_tip": host_tip}
+        }).eq("id", event_id).execute()
+    except Exception as e:
+        log.error(f"hosting partial menu save failed: {e}")
+
+    lines.append("─────────────────────")
+    if is_premium:
+        lines.append("🛒 Type *hosting shopping list* to get a scaled list covering your whole menu\n"
+                     "📋 Type *cook ahead schedule* to plan your prep day by day"
+                     if lang == "en" else
+                     "🛒 *Andika* hosting shopping list *kupata orodha ya ununuzi iliyopimwa kwa wageni wote*\n"
+                     "📋 *Andika* cook ahead schedule *kupanga ratiba ya kupika mapema*")
+    else:
+        lines.append(("⭐ *Get a fully scaled shopping list for all your guests — Premium Ksh 299/month*\n"
+                      "_Type *upgrade* to unlock_") if lang == "en" else
+                     ("⭐ *Pata orodha ya ununuzi iliyopimwa kwa wageni wako wote — Premium Ksh 299/mwezi*\n"
+                      "_Andika *upgrade* kuanza_"))
+    return "\n".join(lines)
+
+
+def generate_host_shopping_list(user: dict, event_id: str) -> str:
+    """Generate and save a scaled shopping list for a hosting event (Premium)."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+
+    if user.get("tier") != "premium":
+        return ("⭐ Orodha ya ununuzi kwa karamu ni ya Premium tu. Andika *upgrade*." if sw
+                else "⭐ Scaled shopping lists for hosting events are Premium only. Type *upgrade* to unlock.")
+
+    try:
+        ev_res = supabase.table("hosting_events").select("*").eq(
+            "id", event_id).eq("user_id", user_id).single().execute()
+        event = ev_res.data
+    except Exception:
+        return ("😕 Sikupata tukio la karamu. Anza upya na *ninataka kupanga karamu*." if sw
+                else "😕 Couldn't find your hosting event. Start fresh with *I'm hosting*.")
+
+    menu_data = event.get("generated_menu")
+    if not menu_data:
+        return ("😕 Tengeneza menyu kwanza kabla ya orodha ya ununuzi." if sw
+                else "😕 Generate a menu first before the shopping list.")
+
+    guests = event.get("guest_count", 10)
+    occasion = event.get("occasion", "gathering")
+
+    # Collect all key ingredients from the menu
+    all_ingredients: list[str] = []
+    for course in menu_data.get("courses", []):
+        for dish in course.get("dishes", []):
+            all_ingredients.extend(dish.get("key_ingredients", []))
+
+    # Deduplicate
+    seen: set = set()
+    unique_ingredients = []
+    for ing in all_ingredients:
+        k = ing.lower().strip()
+        if k not in seen:
+            seen.add(k)
+            unique_ingredients.append(ing)
+
+    # Ask Claude to scale + categorise
+    prompt = f"""You are a smart kitchen assistant. The user is hosting {guests} people for {occasion}.
+
+Here are the key ingredients needed across all dishes on their menu:
+{', '.join(unique_ingredients)}
+
+Your job:
+1. Scale the quantities to serve {guests} guests (assume average portions)
+2. Group by supermarket category: Proteins, Vegetables & Fruits, Dairy & Eggs, Grains & Starches, Spices & Condiments, Drinks, Other
+3. Output ONLY valid JSON — no extra text:
+{{
+  "categories": [
+    {{
+      "name": "Proteins",
+      "items": [
+        {{"ingredient": "Chicken", "quantity": "3 kg", "note": "can be prepped day before"}}
+      ]
+    }}
+  ],
+  "pantry_check": ["salt", "oil", "sugar"]
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1200,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=25,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        list_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_host_shopping_list AI failed: {e}")
+        return ("😕 Sikuweza kutengeneza orodha. Jaribu tena!" if sw
+                else "😕 Couldn't generate the shopping list. Try again!")
+
+    # Save items to shopping_list_items table
+    items_to_insert = []
+    for cat in list_data.get("categories", []):
+        for item in cat.get("items", []):
+            items_to_insert.append({
+                "user_id": user_id,
+                "ingredient_name": item["ingredient"],
+                "quantity": item.get("quantity", ""),
+                "source": "hosting",
+                "source_name": occasion,
+                "status": "pending",
+            })
+    if items_to_insert:
+        try:
+            supabase.table("shopping_list_items").insert(items_to_insert).execute()
+        except Exception as e:
+            log.error(f"hosting shopping list insert failed: {e}")
+
+    # Format output
+    lines = [f"🛒 *Shopping List for {guests} Guests*", f"_{occasion}_", ""]
+    for cat in list_data.get("categories", []):
+        lines.append(f"*{cat['name']}*")
+        for item in cat.get("items", []):
+            note = f" _{item['note']}_" if item.get("note") else ""
+            lines.append(f"  • {item['ingredient']} — {item.get('quantity', '')}{note}")
+        lines.append("")
+
+    pantry_check = list_data.get("pantry_check", [])
+    if pantry_check:
+        lines.append(f"🏠 *Check your pantry first:* {', '.join(pantry_check)}")
+        lines.append("")
+
+    lines.append("✅ _List added to your shopping list — type *shopping list* to view anytime_")
+    return "\n".join(lines)
+
+
+def generate_cook_ahead_schedule(user: dict, event: dict) -> str:
+    """Generate a cook-ahead prep schedule working backwards from event_date (Premium)."""
+    lang = user.get("language", "en")
+    sw = lang == "sw"
+    user_id = user["id"]
+
+    if user.get("tier") != "premium":
+        return (
+            "⭐ *Ratiba ya kupika mapema ni ya Premium tu.*\n\n"
+            "Pata Premium kwa Ksh 299/mwezi — andika *upgrade*." if sw else
+            "⭐ *Cook-ahead schedules are a Premium feature.*\n\n"
+            "Unlock Premium for Ksh 299/month — type *upgrade*."
+        )
+
+    from datetime import date, timedelta
+
+    event_date_raw = event.get("event_date")
+    if not event_date_raw:
+        return (
+            "😕 Sijui tarehe ya tukio lako. Anza upya na *ninataka kupanga karamu* ili niweke tarehe." if sw
+            else "😕 I don't have the date for your event. Start a new plan with *I'm hosting* to set the date."
+        )
+
+    try:
+        event_date = date.fromisoformat(str(event_date_raw))
+    except ValueError:
+        return ("😕 Tarehe si sahihi. Jaribu tena." if sw else "😕 Invalid event date. Try again.")
+
+    today = date.today()
+    days_away = (event_date - today).days
+
+    menu_data = event.get("generated_menu")
+    own_dishes = event.get("own_dishes", "")
+    occasion = event.get("occasion", "gathering")
+    guests = event.get("guest_count", 10)
+    dietary = event.get("dietary_notes") or "none"
+
+    # Build menu description for the prompt
+    if menu_data and menu_data.get("courses"):
+        dish_list = []
+        for course in menu_data["courses"]:
+            for dish in course.get("dishes", []):
+                dish_list.append(dish.get("name", ""))
+        menu_desc = ", ".join(d for d in dish_list if d)
+    elif own_dishes:
+        menu_desc = own_dishes
+    else:
+        return (
+            "😕 Ninahitaji menyu yako kwanza ili nifanye ratiba ya kupika mapema." if sw
+            else "😕 I need your menu first to create a cook-ahead schedule."
+        )
+
+    # Build timeline buckets based on days_away
+    if days_away >= 3:
+        timeline_note = "The event is in {days} days so there is time to spread prep across multiple days.".format(
+            days=days_away)
+    elif days_away == 2:
+        timeline_note = "The event is in 2 days — moderate prep window."
+    elif days_away == 1:
+        timeline_note = "The event is TOMORROW — focus on what can genuinely be done tonight."
+    else:
+        timeline_note = "The event is TODAY — only include immediate day-of tasks."
+
+    prompt = f"""You are an expert catering chef helping someone host {guests} guests for {occasion}.
+Dietary notes: {dietary}
+Menu: {menu_desc}
+Event date: {event_date.strftime('%A, %d %B %Y')} ({days_away} days away from today)
+{timeline_note}
+
+Create a detailed cook-ahead schedule. For each prep task include:
+- WHAT to do (specific action)
+- HOW LONG it takes
+- STORAGE INSTRUCTIONS: exactly how to store it (fridge or freezer, what container type, how long it keeps, any reheating tip)
+
+Group tasks into these time buckets (only include buckets that apply given the days available):
+- "3+ days before": dry prep, marinades, spice blends, stocks
+- "day before": slow-cook items, doughs, sauces, marinating proteins
+- "morning of event": roasting, baking, early assembly
+- "1-2 hours before": final cooking, reheating, plating prep
+- "just before serving": garnishes, dressing salads, final seasoning
+
+Also include a DAY-OF TIMELINE showing what order to do things on the event day with estimated times (work backwards from serving time — assume 1pm lunch or 7pm dinner unless it's a specific meal type).
+
+Output ONLY valid JSON:
+{{
+  "schedule": [
+    {{
+      "bucket": "day before",
+      "tasks": [
+        {{
+          "task": "Marinate the chicken overnight",
+          "duration": "15 min active",
+          "storage": {{
+            "method": "fridge",
+            "container": "covered bowl or zip-lock bag",
+            "keeps": "up to 24 hours",
+            "tip": "Remove from fridge 30 min before cooking to come to room temp"
+          }}
+        }}
+      ]
+    }}
+  ],
+  "day_of_timeline": [
+    {{"time": "9:00 AM", "task": "Start rice cooker and prep garnishes"}},
+    {{"time": "11:30 AM", "task": "Remove chicken from fridge to temper"}}
+  ],
+  "tips": ["One pro tip relevant to this menu"]
+}}"""
+
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1800,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=30,
+        )
+        raw = resp.json()["content"][0]["text"].strip()
+        raw = re.sub(r"```json|```", "", raw).strip()
+        sched_data = json.loads(raw)
+    except Exception as e:
+        log.error(f"generate_cook_ahead_schedule AI failed: {e}")
+        return ("😕 Sikuweza kutengeneza ratiba. Jaribu tena!" if sw
+                else "😕 Couldn't generate the schedule. Please try again!")
+
+    # Save to hosting_events for reference
+    try:
+        supabase.table("hosting_events").update(
+            {"cook_ahead_schedule": sched_data}
+        ).eq("id", event["id"]).execute()
+    except Exception as e:
+        log.error(f"cook_ahead save failed: {e}")
+
+    # Format output
+    date_display = event_date.strftime("%A, %d %B %Y")
+    if days_away == 0:
+        days_label = "— *today!*" if not sw else "— *leo!*"
+    elif days_away == 1:
+        days_label = "— *tomorrow*" if not sw else "— *kesho*"
+    else:
+        days_label = f"— *{days_away} days away*" if not sw else f"— *siku {days_away} zinazoenda*"
+
+    if sw:
+        lines = [
+            f"👨‍🍳 *Ratiba ya Kupika Mapema*",
+            f"📅 {date_display} {days_label}",
+            f"👥 Wageni: {guests} | 🎉 {occasion}",
+            "",
+        ]
+    else:
+        lines = [
+            f"👨‍🍳 *Cook-Ahead Schedule*",
+            f"📅 {date_display} {days_label}",
+            f"👥 {guests} guests | 🎉 {occasion}",
+            "",
+        ]
+
+    bucket_emoji = {
+        "3+ days before": "📦",
+        "day before": "🌙",
+        "morning of event": "🌅",
+        "1-2 hours before": "⏰",
+        "just before serving": "🍽️",
+    }
+
+    for bucket in sched_data.get("schedule", []):
+        bname = bucket.get("bucket", "")
+        emoji = bucket_emoji.get(bname, "🔪")
+        lines.append(f"{emoji} *{bname.upper()}*")
+        for task in bucket.get("tasks", []):
+            lines.append(f"\n• *{task.get('task', '')}*")
+            if task.get("duration"):
+                lines.append(f"  ⏱ {task['duration']}")
+            storage = task.get("storage", {})
+            if storage:
+                method = storage.get("method", "fridge")
+                container = storage.get("container", "")
+                keeps = storage.get("keeps", "")
+                tip = storage.get("tip", "")
+                method_icon = "🧊" if method == "freezer" else "❄️"
+                storage_line = f"  {method_icon} Store in *{container}* in the {method}"
+                if keeps:
+                    storage_line += f" — keeps {keeps}"
+                lines.append(storage_line)
+                if tip:
+                    lines.append(f"  💡 _{tip}_")
+        lines.append("")
+
+    # Day-of timeline
+    timeline = sched_data.get("day_of_timeline", [])
+    if timeline:
+        lines.append("📋 *DAY-OF TIMELINE*")
+        for entry in timeline:
+            lines.append(f"  {entry.get('time', '')} — {entry.get('task', '')}")
+        lines.append("")
+
+    # Pro tips
+    tips = sched_data.get("tips", [])
+    if tips:
+        lines.append("💡 *Pro tip:*")
+        for tip in tips:
+            lines.append(f"_{tip}_")
+        lines.append("")
+
+    lines.append("✅ _Schedule saved! Reply *hosting shopping list* for your scaled grocery list._")
     return "\n".join(lines)
 
 
@@ -772,6 +2522,27 @@ def generate_ai_recipe(pantry_names: list[str], user: dict, meal_type: str = Non
     meal_label = meal_type or "any meal"
     pantry_str = ", ".join(pantry_names)
 
+    # Build cooking equipment context
+    cooking_method = user.get("cooking_method") or "gas"
+    appliances = user.get("appliances") or []
+    method_labels = {
+        "gas": "a gas cooker",
+        "electric": "an electric cooker/hotplate",
+        "jiko": "a charcoal jiko",
+        "mixed": "a gas cooker and charcoal jiko",
+    }
+    method_desc = method_labels.get(cooking_method, "a gas cooker")
+    if appliances:
+        appliance_labels = {
+            "freezer": "freezer", "oven": "oven", "blender": "blender",
+            "microwave": "microwave", "air_fryer": "air fryer",
+            "pressure_cooker": "pressure cooker", "outdoor_jiko": "outdoor charcoal jiko",
+        }
+        appliance_list = ", ".join(appliance_labels.get(a, a) for a in appliances)
+        equip_context = f"The user cooks on {method_desc} and also has: {appliance_list}."
+    else:
+        equip_context = f"The user cooks on {method_desc} and has no special appliances."
+
     prompt = f"""You are a professional Kenyan chef and nutritionist.
 
 Create a delicious {meal_label} recipe using ONLY these available ingredients: {pantry_str}
@@ -782,9 +2553,12 @@ User preferences:
 - Budget: {budget}
 - Language: {"Kiswahili" if lang == "sw" else "English"}
 
+Cooking equipment: {equip_context}
+IMPORTANT: Only suggest cooking methods the user's equipment supports. Do NOT suggest oven-baking if they have no oven, do NOT suggest blending without a blender, etc.
+
 Requirements:
 - Use primarily Kenyan cooking styles and flavours
-- Must be practical and realistic to cook at home
+- Must be practical and realistic to cook at home with the equipment listed above
 - Include accurate nutrition estimates
 - Keep instructions clear and simple
 
@@ -895,13 +2669,31 @@ def create_shopping_list(user_id: str, items: list[str], name: str = "Shopping L
 
 
 def format_shopping_list(items: list[str], name: str = "Shopping List", lang: str = "en") -> str:
-    lines = [t("shopping_list_header", lang, name=name, count=len(items))]
-    lines += [f"  ☐ {item}" for item in items]
-    lines += ["", t("shopping_list_footer", lang)]
+    """Category-grouped shopping list. Pantry subtraction happens before calling this."""
+    if not items:
+        return ("🎉 You already have everything!\n\nReply *cook* to start cooking."
+                if lang == "en" else
+                "🎉 Una kila kitu! Andika *cook* kuanza kupika.")
+
+    # Group by category
+    grouped: dict[str, list[str]] = {}
+    for item in items:
+        cat = categorise_ingredient(item)
+        grouped.setdefault(cat, []).append(item)
+
+    header = t("shopping_list_header", lang, name=name, count=len(items))
+    lines = [header, ""]
+    for cat in sorted(grouped.keys()):
+        lines.append(f"*{cat}*")
+        lines += [f"  ☐ {i}" for i in sorted(grouped[cat])]
+        lines.append("")
+
+    lines.append(t("shopping_list_footer", lang))
     return "\n".join(lines)
 
 
 def shopping_list_for_recipe(recipe_name: str, user_id: str, pantry_names: list[str]) -> str:
+    """Generate a smart shopping list for a recipe, subtracting pantry items."""
     res = supabase.table("recipes").select(
         "id, name, recipe_ingredients(ingredients(name))"
     ).ilike("name", f"%{recipe_name.strip()}%").execute()
@@ -915,13 +2707,18 @@ def shopping_list_for_recipe(recipe_name: str, user_id: str, pantry_names: list[
         for ri in recipe.get("recipe_ingredients", [])
         if ri.get("ingredients") and ri["ingredients"].get("name")
     ]
-    need_to_buy = [i for i in all_ingredients if i.lower() not in pantry_names]
+    pantry_lower = {p.lower() for p in pantry_names}
+    need_to_buy = [i for i in all_ingredients if i.lower() not in pantry_lower]
+    already_have = [i for i in all_ingredients if i.lower() in pantry_lower]
 
     if not need_to_buy:
         return f"🎉 You already have everything for *{recipe['name']}*!\n\nReply *cook* to get the recipe."
 
     create_shopping_list(user_id, need_to_buy, f"For {recipe['name']}")
-    return format_shopping_list(need_to_buy, f"For {recipe['name']}")
+    result = format_shopping_list(need_to_buy, f"For {recipe['name']}")
+    if already_have:
+        result += f"\n\n✅ _Already in pantry: {', '.join(already_have)}_"
+    return result
 
 
 # ── Nutrition Summary ──────────────────────────────────────────────────────────
@@ -1395,33 +3192,216 @@ def handle_onboarding(user: dict, msg: str) -> tuple[str, bool]:
                     payday = None
             except Exception:
                 pass
+        update_user(user_id, {"payday": payday, "onboarding_step": 16})
+        if sw:
+            return (
+                "🍳 Sawa! Swali moja zaidi — unatumia nini kupikia?\n\n"
+                "1️⃣ Jiko la gesi\n"
+                "2️⃣ Jiko la umeme\n"
+                "3️⃣ Jiko la mkaa (charcoal)\n"
+                "4️⃣ Mseto — zaidi ya moja\n\n"
+                "Jibu *1*, *2*, *3* au *4*.", False
+            )
+        return (
+            "🍳 Almost there! One more question — what do you cook on?\n\n"
+            "1️⃣ Gas burner\n"
+            "2️⃣ Electric stove\n"
+            "3️⃣ Jiko (charcoal)\n"
+            "4️⃣ Mix of these\n\n"
+            "Reply *1*, *2*, *3* or *4*.", False
+        )
+
+    if step == 16:
+        m = msg.strip().lower()
+        method_map = {
+            "1": "gas", "gas": "gas", "gesi": "gas",
+            "2": "electric", "electric": "electric", "umeme": "electric",
+            "3": "jiko", "jiko": "jiko", "charcoal": "jiko", "mkaa": "jiko",
+            "4": "mixed", "mix": "mixed", "mseto": "mixed",
+        }
+        method = method_map.get(m, "gas")
+        update_user(user_id, {"cooking_method": method, "onboarding_step": 17})
+        if sw:
+            return (
+                "👍 Sawa!\n\n"
+                "Je, una vifaa gani hivi? (Jibu kwa nambari, e.g. _1 3_)\n\n"
+                "1️⃣ Friji / Freezer\n"
+                "2️⃣ Oveni\n"
+                "3️⃣ Blender\n"
+                "4️⃣ Microwave\n"
+                "5️⃣ Air fryer\n"
+                "6️⃣ Sufuria ya shinikizo (pressure cooker)\n"
+                "7️⃣ Kupikia kwa mkaa nje (outdoor jiko)\n\n"
+                "_Au andika *hapana* kama huna vitu hivi._", False
+            )
+        return (
+            "👍 Got it!\n\n"
+            "Which of these do you have at home? (Reply with numbers, e.g. _1 3_)\n\n"
+            "1️⃣ Fridge / Freezer\n"
+            "2️⃣ Oven\n"
+            "3️⃣ Blender\n"
+            "4️⃣ Microwave\n"
+            "5️⃣ Air fryer\n"
+            "6️⃣ Pressure cooker\n"
+            "7️⃣ Outdoor jiko / charcoal grill\n\n"
+            "_Or type *none* if you don't have any of these._", False
+        )
+
+    if step == 17:
+        m_raw = msg.strip().lower()
+        appliance_map = {
+            "1": "freezer", "2": "oven", "3": "blender",
+            "4": "microwave", "5": "air_fryer", "6": "pressure_cooker",
+            "7": "outdoor_jiko",
+        }
+        appliances = []
+        if m_raw not in ("none", "hapana"):
+            for part in m_raw.replace(",", " ").split():
+                a = appliance_map.get(part.strip())
+                if a:
+                    appliances.append(a)
+        update_user(user_id, {"appliances": appliances, "onboarding_step": 18})
+        if sw:
+            return (
+                "👍 Vizuri!\n\n"
+                "Je, unapika vipi kwa kawaida? 🍳\n\n"
+                "1️⃣ *Napika mara moja kwa wiki* — Napanga chakula cha wiki nzima siku moja\n"
+                "2️⃣ *Nina menyu / ratiba* — Ninapanga nini nitapika kila siku, halafu napika kila siku\n"
+                "3️⃣ *Naamua kila siku* — Naamua ninachopika asubuhi au jioni", False
+            )
+        return (
+            "👍 Got it!\n\n"
+            "How do you usually cook? 🍳\n\n"
+            "1️⃣ *I cook once for the whole week* — batch cook everything on one day\n"
+            "2️⃣ *I plan a weekly menu* — I plan what to cook each day but cook fresh daily\n"
+            "3️⃣ *I decide each day* — I figure out what to cook on the day", False
+        )
+
+    if step == 18:
+        m_raw = msg.strip().lower()
+        style_map = {
+            "1": "batch", "batch": "batch", "cook once": "batch", "napika mara moja": "batch",
+            "2": "menu", "menu": "menu", "nina menyu": "menu", "ratiba": "menu",
+            "3": "daily", "daily": "daily", "naamua": "daily", "each day": "daily",
+        }
+        cooking_style = style_map.get(m_raw, "daily")
+        update_user(user_id, {"cooking_style": cooking_style, "onboarding_step": 19})
+        if sw:
+            return (
+                "👍 Sawa!\n\n"
+                "Unapika mlo gani nyumbani? (Chagua moja au zaidi, e.g. _1 3_)\n\n"
+                "1️⃣ 🌅 *Kiamsha kinywa* — Breakfast\n"
+                "2️⃣ ☀️ *Chakula cha mchana* — Lunch\n"
+                "3️⃣ 🌙 *Chakula cha jioni* — Dinner", False
+            )
+        return (
+            "👍 Got it!\n\n"
+            "Which meals do you cook at home? (Pick one or more, e.g. _1 3_)\n\n"
+            "1️⃣ 🌅 *Breakfast*\n"
+            "2️⃣ ☀️ *Lunch*\n"
+            "3️⃣ 🌙 *Dinner*", False
+        )
+
+    if step == 19:
+        m_raw = msg.strip().lower()
+        meal_map = {"1": "breakfast", "2": "lunch", "3": "dinner"}
+        planned_meals = []
+        for part in m_raw.replace(",", " ").split():
+            meal = meal_map.get(part.strip())
+            if meal:
+                planned_meals.append(meal)
+        if not planned_meals:
+            planned_meals = ["dinner"]  # sensible default
+        update_user(user_id, {"planned_meals": planned_meals, "onboarding_step": 20})
+        # Ask for dinner nudge time (everyone gets this)
+        if sw:
+            return (
+                "👍 Vizuri!\n\n"
+                "Unataka kupokea ukumbusho wa chakula cha jioni saa ngapi? ⏰\n\n"
+                "1️⃣ Saa 10 asubuhi (4pm)\n"
+                "2️⃣ Saa 11 asubuhi (5pm) — kawaida\n"
+                "3️⃣ Saa 12 jioni (6pm)\n\n"
+                "_Au andika wakati wako, e.g. *3:30pm*_", False
+            )
+        return (
+            "👍 Perfect!\n\n"
+            "What time should I nudge you about dinner? ⏰\n\n"
+            "1️⃣ 4pm\n"
+            "2️⃣ 5pm — most popular\n"
+            "3️⃣ 6pm\n\n"
+            "_Or type your own time, e.g. *4:30pm*_", False
+        )
+
+    if step == 20:
+        m_raw = msg.strip().lower()
+        # Parse nudge hour
+        hour_map = {"1": 16, "2": 17, "3": 18}
+        nudge_hour = hour_map.get(m_raw.strip())
+        if nudge_hour is None:
+            # Try to parse a time like "4:30pm", "5pm", "17:00"
+            t_match = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", m_raw)
+            if t_match:
+                h = int(t_match.group(1))
+                meridiem = t_match.group(3)
+                if meridiem == "pm" and h < 12:
+                    h += 12
+                elif meridiem == "am" and h == 12:
+                    h = 0
+                nudge_hour = max(6, min(22, h))
+            else:
+                nudge_hour = 17  # fallback
         name = user.get("full_name", "Friend")
-        style = user.get("cooking_style", "daily")
+        cooking_style = user.get("cooking_style", "daily")
+        planned_meals = user.get("planned_meals") or ["dinner"]
+        breakfast_nudge = "breakfast" in planned_meals and cooking_style == "daily"
         update_user(user_id, {
-            "payday": payday,
+            "dinner_nudge_hour": nudge_hour,
+            "breakfast_nudge_enabled": breakfast_nudge,
+            "lunch_nudge_enabled": "lunch" in planned_meals and cooking_style == "daily",
             "onboarding_complete": True,
-            "onboarding_step": 16,
+            "onboarding_step": 21,
             "awaiting_meal_type": False,
             "awaiting_pantry_action": False,
             "awaiting_profile_action": False,
             "awaiting_cooking_confirmation": False,
             "pending_recipe_options": None,
         })
-        style_msg = "I'll suggest weekly meal plans for you! 📅" if style == "meal_prep" else "I'll suggest fresh daily recipes! 🍳"
+        # Set up notification prefs rows
+        try:
+            supabase.table("user_notification_prefs").upsert([
+                {
+                    "user_id": user_id, "notif_type": "daily_dinner",
+                    "enabled": True, "hour_of_day": nudge_hour,
+                },
+            ] + ([{
+                "user_id": user_id, "notif_type": "daily_breakfast",
+                "enabled": True, "hour_of_day": 6,
+            }] if breakfast_nudge else []),
+            on_conflict="user_id,notif_type").execute()
+        except Exception as e:
+            log.warning(f"Could not set notification prefs: {e}")
+
+        nudge_time = f"{nudge_hour % 12 or 12}{'am' if nudge_hour < 12 else 'pm'}"
+        style_msgs = {
+            "batch": "I'll help you plan your whole week in one go! 📅",
+            "menu":  "I'll send you your planned dinner each evening so you're ready! 📋",
+            "daily": f"I'll ask what you're in the mood for at {nudge_time} each day! 🍳",
+        }
+        style_msg = style_msgs.get(cooking_style, style_msgs["daily"])
         if sw:
             return (
-                f"🎉 Umeweka vizuri kabisa, *{name}*!\n\n"
+                f"🎉 Umeweka vizuri kabisa, *{name}*! Karibu PantryChef! 🧑‍🍳\n\n"
                 f"{style_msg}\n\n"
-                "Hatua ya mwisho — niambie una nini nyumbani sasa hivi:\n\n"
+                "Sasa niambie una nini nyumbani sasa hivi:\n\n"
                 "💬 _\"Nina mayai, nyanya, mchele na kuku\"_\n"
                 "💬 _\"Nimenunua unga, vitunguu na nyama\"_\n\n"
                 "📸 Au piga picha ya friji au risiti yako!\n\n"
                 "_Andika *ruka* kama unataka kufanya hivi baadaye_", True
             )
         return (
-            f"🎉 You're all set, *{name}*!\n\n"
+            f"🎉 You're all set, *{name}*! Welcome to PantryChef! 🧑‍🍳\n\n"
             f"{style_msg}\n\n"
-            "One last step — tell me what you have at home right now:\n\n"
+            "Now tell me what you have at home right now:\n\n"
             "💬 _\"I have eggs, tomatoes, rice and chicken\"_\n"
             "💬 _\"I bought flour, onions and minced beef\"_\n\n"
             "📸 Or send a photo of your fridge or receipt!\n\n"
@@ -1640,6 +3620,54 @@ def route(msg: str, user: dict) -> str:
                 "2️⃣  🥕 *Used some ingredients* — tell me which ones\n"
                 "3️⃣  ❌ *Not yet* — keep pantry as is"
             )
+
+    # NEW APPLIANCE — "I bought an airfryer" / "nimepata oven" / "I have a blender now"
+    _new_appliance = re.search(
+        r"(?:i (?:bought|got|have|purchased|just got)|nimepata|nimenunua|nina sasa)\s+a?n?\s*"
+        r"(air\s*fry(?:er)?|oven|blender|freezer|microwave|pressure\s*cooker|jiko)",
+        m, re.IGNORECASE,
+    )
+    if _new_appliance:
+        raw = _new_appliance.group(1).lower().replace(" ", "_").replace("-", "_")
+        # Normalise to our canonical keys
+        APPLIANCE_CANON = {
+            "air_fryer": "air_fryer", "airfryer": "air_fryer", "air_fry": "air_fryer",
+            "oven": "oven", "blender": "blender", "freezer": "freezer",
+            "microwave": "microwave",
+            "pressure_cooker": "pressure_cooker", "jiko": "outdoor_jiko",
+        }
+        canon = APPLIANCE_CANON.get(raw, raw)
+        current = list(user.get("appliances") or [])
+        if canon not in current:
+            current.append(canon)
+            update_user(user_id, {"appliances": current})
+        appliance_labels = {
+            "air_fryer": "air fryer", "oven": "oven", "blender": "blender",
+            "freezer": "freezer", "microwave": "microwave",
+            "pressure_cooker": "pressure cooker", "outdoor_jiko": "outdoor jiko",
+        }
+        label = appliance_labels.get(canon, canon.replace("_", " "))
+        if lang == "sw":
+            return (f"🎉 Vizuri! Nimeongeza *{label}* kwenye vifaa vyako vya jikoni.\n\n"
+                    f"Mapishi yanayohitaji {label} yataonekana sasa unapoomba mapishi. 🍳")
+        return (f"🎉 Nice! I've added *{label}* to your kitchen equipment.\n\n"
+                f"Recipes that use a {label} will now show up when you ask for suggestions. 🍳")
+
+    # SAVE RECIPE HANDLER
+    SAVE_TRIGGERS = {"save", "hifadhi", "save recipe", "hifadhi mapishi", "yes save", "save it"}
+    if m in SAVE_TRIGGERS:
+        title = user.get("last_recipe_title", "")
+        recipe_text = user.get("last_recipe_text", "")
+        if title and recipe_text:
+            return save_recipe_for_user(
+                user_id, title, recipe_text,
+                meal_type=user.get("last_recipe_meal_type"),
+                cuisine=user.get("last_recipe_cuisine"),
+                user=user,
+            )
+        return ("No recent recipe to save. Get a recipe first by typing *cook*."
+                if lang == "en" else
+                "Hakuna mapishi ya hivi karibuni. Pata mapishi kwanza kwa kuandika *cook*.")
 
     # RATING HANDLER
     if user.get("awaiting_rating_recipe_id") and (m in ("1","2","3","4","5") or m == "skip"):
@@ -1860,12 +3888,7 @@ Return ONLY valid JSON:
 
         if m in ("6", "saved recipes", "saved", "mapishi yangu"):
             saved = get_saved_recipes(user_id)
-            if not saved:
-                return "⭐ No saved recipes yet.\n\nAfter getting a recipe reply:\n_save [recipe name]_"
-            lines = ["⭐ *Your Saved Recipes:*", ""]
-            lines += [f"  {i+1}. {r}" for i, r in enumerate(saved)]
-            lines += ["", "Reply *cook* for a new suggestion!"]
-            return "\n".join(lines)
+            return format_saved_recipes_list(saved, lang)
 
         if m in ("5", "surprise me", "surprise", "chochote"):
             meal_type = None
@@ -1963,12 +3986,7 @@ Return ONLY valid JSON:
             return get_nutrition_summary(user_id, lang, user=user)
         elif m in ("4", "saved recipes", "saved", "mapishi yangu", "favourites"):
             saved = get_saved_recipes(user_id)
-            if not saved:
-                return "⭐ No saved recipes yet.\n\nAfter getting a recipe reply:\n_save [recipe name]_"
-            lines = ["⭐ *Your Saved Recipes:*", ""]
-            lines += [f"  {i+1}. {r}" for i, r in enumerate(saved)]
-            lines += ["", "Reply *cook* for a new suggestion!"]
-            return "\n".join(lines)
+            return format_saved_recipes_list(saved, lang)
         elif m in ("5", "back", "rudi"):
             return main_menu(name, lang)
         else:
@@ -2027,6 +4045,80 @@ Return ONLY valid JSON:
         reply, _ = handle_onboarding({**user, "onboarding_step": 0}, msg)
         return reply
 
+    # HOSTING / PARTY PLANNING — active state
+    if user.get("hosting_step"):
+        return handle_hosting_state(user, msg)
+
+    # HOSTING / PARTY PLANNING — trigger
+    if re.search(
+        r"i(?:'?m| am) hosting|hosting party|party planning|plan.*party|host.*dinner|host.*lunch"
+        r"|ninataka kupanga karamu|napanga karamu|ninahost|nataka kuhost"
+        r"|hosting|ninaandaa karamu",
+        m, re.IGNORECASE
+    ):
+        return start_hosting_flow(user)
+
+    # HOSTING SHOPPING LIST (premium)
+    if re.search(r"host(?:ing)? shopping list|orodha.*karamu|karamu.*orodha", m, re.IGNORECASE):
+        event_id = user.get("hosting_event_id")
+        if not event_id:
+            # Try to find their most recent hosting event
+            try:
+                ev_res = supabase.table("hosting_events").select("id").eq(
+                    "user_id", user_id
+                ).order("created_at", desc=True).limit(1).execute()
+                event_id = ev_res.data[0]["id"] if ev_res.data else None
+            except Exception:
+                event_id = None
+        if event_id:
+            return generate_host_shopping_list(user, event_id)
+        return ("Panga karamu kwanza! Andika *ninataka kupanga karamu*." if lang == "sw"
+                else "Plan an event first! Type *I'm hosting* to start.")
+
+    # COOK-AHEAD SCHEDULE
+    if re.search(
+        r"cook.?ahead|cook ahead schedule|prep schedule|kupika mapema|ratiba.*kupika|prepara.*karamu",
+        m, re.IGNORECASE
+    ):
+        event_id = user.get("hosting_event_id")
+        if not event_id:
+            try:
+                ev_res = supabase.table("hosting_events").select("id").eq(
+                    "user_id", user_id
+                ).order("created_at", desc=True).limit(1).execute()
+                event_id = ev_res.data[0]["id"] if ev_res.data else None
+            except Exception:
+                event_id = None
+        if event_id:
+            try:
+                ev_res = supabase.table("hosting_events").select("*").eq("id", event_id).single().execute()
+                return generate_cook_ahead_schedule(user, ev_res.data)
+            except Exception as e:
+                log.error(f"cook_ahead fetch failed: {e}")
+        return ("Panga karamu kwanza! Andika *ninataka kupanga karamu*." if lang == "sw"
+                else "Plan an event first! Type *I'm hosting* to start.")
+
+    # ── UPGRADE / PAYMENT TRIGGERS ────────────────────────────────────────────
+
+    # Admin: approve a manual M-Pesa payment ("approve QHX2K9ABC1")
+    if ADMIN_WHATSAPP and user.get("whatsapp_number", "").replace("+", "") == ADMIN_WHATSAPP.replace("+", "") \
+            and m.startswith("approve "):
+        return handle_admin_approve(msg.strip()[8:])
+
+    # User sent their M-Pesa code after paying manually (original case — codes are uppercase)
+    if user.get("awaiting_payment_code") and re.fullmatch(r"[A-Za-z0-9]{8,13}", msg.strip()):
+        return handle_manual_payment_code(user, msg.strip())
+
+    if m in ("premium", "upgrade", "subscribe", "bei", "bei ya premium", "pricing", "renew",
+             "renew premium", "ongeza", "ngapi", "how much"):
+        return handle_upgrade_command(user)
+
+    if m in ("pay", "lipa", "pay now", "lipa sasa", "nunua", "buy premium", "subscribe now"):
+        return handle_pay_command(user)
+
+    if m in ("pay manually", "lipa mwenyewe", "lipa manually", "manual payment"):
+        return handle_pay_manual_command(user)
+
     # PANTRY COMMAND
     if m in ("pantry", "ingredients", "my pantry", "my ingredients", "🧺"):
         update_user(user_id, {"awaiting_pantry_action": True})
@@ -2082,15 +4174,233 @@ Return ONLY valid JSON:
         recipe_name = msg[5:].strip()
         return save_recipe_by_name(user_id, recipe_name, name) if recipe_name else "Tell me which recipe to save:\n_save Pilau_"
 
-    # SAVED RECIPES
-    if m in ("saved", "favourites", "favorites", "my recipes", "saved recipes"):
+    # SAVED RECIPES — list
+    if m in ("saved", "favourites", "favorites", "my recipes", "saved recipes",
+             "mapishi yangu", "mapishi yaliyohifadhiwa"):
         saved = get_saved_recipes(user_id)
-        if not saved:
-            return "⭐ No saved recipes yet.\n\nAfter getting a recipe reply:\n_save [recipe name]_"
-        lines = ["⭐ *Your Saved Recipes:*", ""]
-        lines += [f"  {i+1}. {r}" for i, r in enumerate(saved)]
-        lines += ["", "Reply *cook* for a new suggestion!"]
-        return "\n".join(lines)
+        return format_saved_recipes_list(saved, lang)
+
+    # VIEW A SPECIFIC SAVED RECIPE — "recipe 3" / "mapishi 3"
+    _recipe_num = re.match(r"^(?:recipe|mapishi)\s+(\d+)$", m)
+    if _recipe_num:
+        num = int(_recipe_num.group(1))
+        rec = get_saved_recipe_by_number(user_id, num)
+        if rec:
+            update_user(user_id, {
+                "last_recipe_title": rec["title"],
+                "last_recipe_text": rec.get("recipe_text", ""),
+                "last_recipe_meal_type": rec.get("meal_type"),
+                "last_recipe_cuisine": rec.get("cuisine"),
+            })
+            header = f"📖 *{rec['title']}*\n\n"
+            body = rec.get("recipe_text") or "(No recipe text saved)"
+            return header + body + "\n\n💾 Reply *save* to re-save, or *cook* for new ideas."
+        return (f"❌ Recipe #{num} not found. Type *my recipes* to see your list."
+                if lang == "en" else
+                f"❌ Mapishi #{num} hayapatikani. Andika *mapishi yangu* kuona orodha.")
+
+    # MY PRICES
+    if m in ("my prices", "bei zangu", "prices", "ingredient prices"):
+        return format_my_prices(user_id, lang)
+
+    # SET A PRICE — "price chicken 350" / "price rice 120 kg" / "bei kuku 350"
+    _price_set = re.match(
+        r"^(?:price|bei)\s+([a-z\s]+?)\s+([\d.]+)(?:\s+(\w+))?$", m)
+    if _price_set:
+        ing = _price_set.group(1).strip()
+        try:
+            price = float(_price_set.group(2))
+        except ValueError:
+            price = 0
+        unit = _price_set.group(3) or "unit"
+        if price > 0:
+            return set_user_price(user_id, ing, price, unit)
+
+    # REMOVE A PRICE — "remove price chicken" / "ondoa bei kuku"
+    _price_rm = re.match(r"^(?:remove price|delete price|ondoa bei)\s+(.+)$", m)
+    if _price_rm:
+        return remove_user_price(user_id, _price_rm.group(1).strip())
+
+    # MEAL PLAN — "plan my week" / "panga wiki" / "my meal plan" / "ratiba yangu"
+    if re.search(r"plan my week|plan the week|panga wiki|meal plan|ratiba yangu|my plan|week plan", m):
+        existing = get_active_meal_plan(user_id)
+        if existing and existing.get("items"):
+            return format_meal_plan(existing, lang)
+        pantry = get_household_pantry_names(user)
+        return generate_meal_plan(user, pantry)
+
+    # CHANGE MEAL PLAN ITEM — "change Monday dinner to pilau" / "badilisha Jumatatu"
+    _change_plan = re.match(
+        r"(?:change|swap|badilisha|replace)\s+(\w+)\s+(breakfast|lunch|dinner|kiamsha|mchana|jioni)\s+(?:to\s+)?(.+)",
+        m, re.IGNORECASE)
+    if _change_plan:
+        day_raw = _change_plan.group(1).lower()
+        meal_raw = _change_plan.group(2).lower()
+        recipe_name = _change_plan.group(3).strip()
+        day_map = {d.lower(): i for i, d in enumerate(DAYS_EN)}
+        day_map.update({d.lower(): i for i, d in enumerate(DAYS_SW)})
+        meal_map = {"kiamsha": "breakfast", "mchana": "lunch", "jioni": "dinner"}
+        meal_type = meal_map.get(meal_raw, meal_raw)
+        day_idx = day_map.get(day_raw)
+        plan = get_active_meal_plan(user_id)
+        if plan and day_idx is not None:
+            # Try to find the recipe in DB first
+            matches = find_matching_recipes(get_household_pantry_names(user), user, meal_type=meal_type)
+            matched = next((r for r in matches if recipe_name.lower() in r["name"].lower()), None)
+            set_meal_plan_item(plan["id"], user_id, day_idx, meal_type,
+                               matched["name"] if matched else recipe_name.title(),
+                               recipe_id=matched["id"] if matched else None)
+            day_name = DAYS_SW[day_idx] if lang == "sw" else DAYS_EN[day_idx]
+            return (f"✅ Nimebadilisha *{day_name} {meal_type}* kuwa *{recipe_name.title()}*. 👍"
+                    if lang == "sw" else
+                    f"✅ Changed *{day_name} {meal_type}* to *{recipe_name.title()}*. 👍")
+        return t("error_generic", lang)
+
+    # SHOPPING LIST — view current list
+    if re.search(r"^(?:shopping list|orodha ya ununuzi|my list|orodha yangu|show list|nini cha kununua)$", m):
+        # If they have a meal plan, offer plan-based list; else show manual list
+        plan = get_active_meal_plan(user_id)
+        if plan and plan.get("items"):
+            return generate_shopping_list_from_plan(user_id, user)
+        return format_shopping_list_status(user_id, lang)
+
+    # ADD TO SHOPPING LIST — "add milk to list" / "add to shopping list: eggs, bread"
+    _add_list = re.search(r"(?:add|ongeza)\s+(.+?)\s+(?:to (?:my )?(?:shopping )?list|kwenye orodha)", m)
+    if _add_list:
+        raw_items = [i.strip() for i in re.split(r"[,&]| and | na ", _add_list.group(1)) if i.strip()]
+        added = add_to_shopping_list(user_id, raw_items, source="manual")
+        if lang == "sw":
+            return f"✅ Nimeongeza *{', '.join(raw_items)}* kwenye orodha yako ya ununuzi. 🛒\nAndika *orodha ya ununuzi* kuona."
+        return f"✅ Added *{', '.join(raw_items)}* to your shopping list. 🛒\nType *shopping list* to view."
+
+    # DONE SHOPPING / MARK BOUGHT — handled via receipt photo mainly, but text fallback
+    if re.search(r"^(?:done shopping|nimemaliza kununua|finished shopping|nimefika nyumbani)$", m):
+        items = get_shopping_list_items(user_id, status="pending")
+        if not items:
+            return ("🛒 Orodha yako ya ununuzi iko tupu tayari." if lang == "sw"
+                    else "🛒 Your shopping list is already empty.")
+        names = [i["ingredient_name"] for i in items]
+        # Mark all as bought and add to pantry
+        mark_shopping_items_bought(user_id, names)
+        added, _ = add_ingredients(user_id, names)
+        return ("✅ Vizuri! Nimeweka vitu vyote kwenye pantry yako.\n\n"
+                f"Nimeongeza: {', '.join(added[:10])}" if lang == "sw" else
+                f"✅ Great! I've added everything to your pantry.\n\n"
+                f"Added: {', '.join(added[:10])}")
+
+    # RECEIPT SCAN — unmatched list items response (bought/skip/carry)
+    pending_unmatched_raw = user.get("pending_receipt_unmatched")
+    if pending_unmatched_raw:
+        try:
+            unmatched = json.loads(pending_unmatched_raw)
+        except Exception:
+            unmatched = []
+        if unmatched:
+            ml = m.lower()
+            actions: dict[int, str] = {}
+            for action_word, action_key in [
+                (r"bought|imenunuliwa|buy", "bought"),
+                (r"skip|ruka|remove", "skip"),
+                (r"carry|beba|keep|next", "carry"),
+            ]:
+                for hit in re.finditer(rf"(?:{action_word})\s+([\d,\s]+)", ml):
+                    for n in re.findall(r"\d+", hit.group(1)):
+                        actions[int(n)] = action_key
+            if re.search(r"(?:all|zote)\s*(?:bought|imenunuliwa|buy)", ml):
+                actions = {i + 1: "bought" for i in range(len(unmatched))}
+            elif re.search(r"(?:skip|ruka)\s*(?:all|zote)", ml):
+                actions = {i + 1: "skip" for i in range(len(unmatched))}
+            elif re.search(r"(?:carry|beba)\s*(?:all|zote)", ml):
+                actions = {i + 1: "carry" for i in range(len(unmatched))}
+
+            if actions:
+                bought_names, skip_names = [], []
+                for idx_i, name_item in enumerate(unmatched, start=1):
+                    act = actions.get(idx_i, "carry")
+                    if act == "bought":
+                        bought_names.append(name_item)
+                    elif act == "skip":
+                        skip_names.append(name_item)
+                if bought_names:
+                    add_ingredients_by_name(user_id, bought_names)
+                    mark_shopping_items_bought(user_id, bought_names)
+                if skip_names:
+                    try:
+                        for sn in skip_names:
+                            supabase.table("shopping_list_items").update(
+                                {"status": "skipped"}
+                            ).eq("user_id", user_id).ilike(
+                                "ingredient_name", sn
+                            ).eq("status", "pending").execute()
+                    except Exception as e:
+                        log.error(f"Receipt skip failed: {e}")
+                update_user(user_id, {"pending_receipt_unmatched": None})
+                parts = []
+                if bought_names:
+                    parts.append(("✅ Nimeongeza kwenye pantry" if lang == "sw"
+                                  else "✅ Added to pantry") + f": {', '.join(bought_names)}")
+                if skip_names:
+                    parts.append(("🗑️ Imetolewa kwenye orodha" if lang == "sw"
+                                  else "🗑️ Removed from list") + f": {', '.join(skip_names)}")
+                carried = [unmatched[i - 1] for i in range(1, len(unmatched) + 1)
+                           if actions.get(i, "carry") == "carry"]
+                if carried:
+                    parts.append(("📋 Imebaki kwa wiki ijayo" if lang == "sw"
+                                  else "📋 Kept for next shop") + f": {', '.join(carried)}")
+                return "\n".join(parts) if parts else ("✅ Done!" if lang == "en" else "✅ Imekamilika!")
+
+    # RECEIPT SCAN — extra items response (all / numbers / no)
+    pending_extras_raw = user.get("pending_receipt_extras")
+    if pending_extras_raw:
+        try:
+            extras = json.loads(pending_extras_raw)
+        except Exception:
+            extras = []
+        if extras:
+            ml = m.lower()
+            if re.search(r"^(?:no|hapana|skip|ruka)$", ml):
+                update_user(user_id, {"pending_receipt_extras": None})
+                return ("❌ Sawa, nimeziruka." if lang == "sw" else "❌ OK, skipped them all.")
+            chosen: list[str] = []
+            if re.search(r"^(?:all|zote|yes|ndiyo)$", ml):
+                chosen = list(extras)
+            else:
+                for n in re.findall(r"\d+", ml):
+                    idx_e = int(n) - 1
+                    if 0 <= idx_e < len(extras):
+                        chosen.append(extras[idx_e])
+            if chosen:
+                update_user(user_id, {"pending_receipt_extras": None})
+                add_ingredients_by_name(user_id, chosen)
+                if lang == "sw":
+                    return f"✅ Nimeongeza kwenye pantry yako: {', '.join(chosen)} 🎉"
+                return f"✅ Added to your pantry: {', '.join(chosen)} 🎉"
+
+    # MOOD RESPONSE — if awaiting mood
+    if user.get("awaiting_mood_response"):
+        return handle_mood_query(user, msg, meal_type=user.get("mood_meal_type"))
+
+    # NOTIFICATION / REMINDER SETTINGS
+    if re.search(
+        r"notification|reminder|remind|expiry reminder|meal plan.*remind|shopping.*remind"
+        r"|arifa|ukumbusho|turn off.*expiry|turn off.*reminder|turn on.*reminder"
+        r"|set.*reminder|change.*reminder|my reminders|my notifications",
+        m,
+    ):
+        return handle_notification_settings(user, msg)
+
+    # BUDGET COOKING — "cook on budget 500" / "I have Ksh 500" / "budget cook 500"
+    _budget = re.search(
+        r"(?:budget\s*cook|cook\s*on\s*budget|i\s*have\s*ksh|nina\s*ksh|budget)\s*[\s:]?\s*([\d,]+)",
+        m)
+    if _budget:
+        try:
+            budget = float(_budget.group(1).replace(",", ""))
+        except ValueError:
+            budget = 0
+        if budget > 0:
+            pantry = get_household_pantry_names(user)
+            return budget_cook_prompt(budget, pantry, user)
 
     # RECIPE / MEAL TYPE from direct text
     if meal_type is None:
@@ -2356,42 +4666,6 @@ Return ONLY valid JSON:
         if result:
             return result
 
-    # PREMIUM INFO
-    if m in ("premium", "upgrade", "subscribe", "bei", "bei ya premium"):
-        return upgrade_info(lang)
-
-    # PAY / LIPA — trigger M-Pesa STK push
-    if m in ("pay", "lipa", "nunua", "buy premium", "subscribe now"):
-        if is_premium(user):
-            if lang == "sw":
-                return f"⭐ Tayari una Premium, {name}! Asante 🙏"
-            return f"⭐ You're already on Premium, {name}! Thank you 🙏"
-        if not MPESA_CONSUMER_KEY or not MPESA_CALLBACK_URL:
-            if lang == "sw":
-                return "😕 Malipo ya M-Pesa hayajaandaliwa bado. Jaribu tena baadaye."
-            return "😕 M-Pesa payments are not configured yet. Please try again later."
-        phone = user.get("whatsapp_number", "")
-        if lang == "sw":
-            pending_msg = (
-                f"💳 Tuma Ksh {PREMIUM_AMOUNT} kwa M-Pesa...\n\n"
-                "Angalia simu yako kwa ombi la M-Pesa! 📱\n"
-                "_Weka PIN yako ya M-Pesa kukamilisha malipo._"
-            )
-        else:
-            pending_msg = (
-                f"💳 Sending Ksh {PREMIUM_AMOUNT} M-Pesa request...\n\n"
-                "Check your phone for the M-Pesa prompt! 📱\n"
-                "_Enter your M-Pesa PIN to complete payment._"
-            )
-        result = mpesa_stk_push(phone, user_id, PREMIUM_AMOUNT)
-        if result["success"]:
-            return pending_msg
-        else:
-            log.warning(f"STK push failed: {result.get('error')}")
-            if lang == "sw":
-                return "😕 Ombi la M-Pesa halikufanikiwa. Hakikisha nambari yako ya simu iko sahihi na ujaribu tena."
-            return "😕 M-Pesa request failed. Please ensure your number is correct and try again."
-
     # MY PLAN / TIER STATUS
     if m in ("my plan", "my tier", "plan yangu", "subscription", "account"):
         tier = user.get("tier", "free")
@@ -2599,20 +4873,21 @@ def handle_photo(media_files: list[dict], user: dict) -> str:
             "Or just type: _I have tomatoes, eggs, garlic_"
         )
 
+    has_receipt = "receipt" in image_types
+
+    # ── RECEIPT SCAN FLOW ──────────────────────────────────────────────────────
+    if has_receipt:
+        return _handle_receipt_scan(user, unique_found, sw)
+
+    # ── FRIDGE / PANTRY PHOTO FLOW (unchanged) ─────────────────────────────────
     update_user(user_id, {"pending_photo_ingredients": json.dumps(unique_found)})
 
-    # Build summary header
     photo_count = len(media_files)
-    has_receipt = "receipt" in image_types
-    has_fridge = any(t in ("fridge", "other") for t in image_types)
-
     if photo_count == 1:
-        type_emoji = "🧾" if has_receipt else "🧊"
-        type_label = ("risiti" if sw else "receipt") if has_receipt else ("friji/pantry" if sw else "fridge/pantry")
         if sw:
-            header = f"{type_emoji} *Nimechunguza {type_label} yako!*"
+            header = "🧊 *Nimechunguza friji/pantry yako!*"
         else:
-            header = f"{type_emoji} *I analysed your {type_label}!*"
+            header = "🧊 *I analysed your fridge/pantry!*"
     else:
         if sw:
             header = f"📸 *Nimechunguza picha {photo_count} zako!*"
@@ -2629,7 +4904,7 @@ def handle_photo(media_files: list[dict], user: dict) -> str:
             "✏️ Au sema unataka kuruka: _ndiyo lakini ruka maziwa_",
         ]
     else:
-        count_line = f"Found {len(unique_found)} ingredient(s) across all photos:"
+        count_line = f"Found {len(unique_found)} ingredient(s):"
         confirm_lines = [
             "",
             "Shall I add all of these to your pantry?", "",
@@ -2642,6 +4917,157 @@ def handle_photo(media_files: list[dict], user: dict) -> str:
     lines += [f"  • {i}" for i in unique_found]
     lines += confirm_lines
     return "\n".join(lines)
+
+
+def _handle_receipt_scan(user: dict, receipt_items: list[str], sw: bool) -> str:
+    """
+    Match receipt items against pending shopping list items.
+    - Matched items  → auto-tick as 'bought' + add to pantry
+    - List items NOT on receipt → present to user (bought elsewhere / skip / carry forward)
+    - Extra receipt items not on list → ask user if they want to add all/some to pantry
+    """
+    user_id = user["id"]
+
+    def normalise(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+
+    # Fetch pending shopping list
+    pending = get_shopping_list_items(user_id, status="pending")
+    receipt_norm = {normalise(r): r for r in receipt_items}
+
+    matched_ids: list[str] = []
+    matched_names: list[str] = []
+    unmatched_names: list[str] = []
+
+    for item in pending:
+        iname = item["ingredient_name"]
+        inorm = normalise(iname)
+        found = any(inorm in rnorm or rnorm in inorm for rnorm in receipt_norm)
+        if found:
+            matched_ids.append(item["id"])
+            matched_names.append(iname)
+        else:
+            unmatched_names.append(iname)
+
+    # Find extra receipt items not on list at all
+    list_norm_set = {normalise(n) for n in [i["ingredient_name"] for i in pending]}
+    extra_items: list[str] = [
+        rraw for rnorm, rraw in receipt_norm.items()
+        if not any(rnorm in ln or ln in rnorm for ln in list_norm_set)
+    ]
+
+    # Auto-tick matched items as bought and add to pantry
+    if matched_ids:
+        try:
+            supabase.table("shopping_list_items").update({"status": "bought"}).in_(
+                "id", matched_ids
+            ).execute()
+        except Exception as e:
+            log.error(f"Receipt scan: failed to tick matched items: {e}")
+        add_ingredients_by_name(user_id, matched_names)
+
+    # Build reply
+    lines: list[str] = []
+    if sw:
+        lines.append("🧾 *Nimesoma risiti yako!*\n")
+        if matched_names:
+            lines.append(f"✅ *Imenunuliwa ({len(matched_names)}) — imeongezwa kwenye pantry:*")
+            lines += [f"  • {n}" for n in matched_names]
+            lines.append("")
+    else:
+        lines.append("🧾 *Got your receipt!*\n")
+        if matched_names:
+            lines.append(f"✅ *Bought ({len(matched_names)}) — added to your pantry:*")
+            lines += [f"  • {n}" for n in matched_names]
+            lines.append("")
+
+    # Items on list not found on receipt
+    if unmatched_names:
+        if sw:
+            lines.append(f"❓ *Vitu {len(unmatched_names)} vya orodha visivyoonekana kwenye risiti:*")
+            lines += [f"  {i + 1}. {n}" for i, n in enumerate(unmatched_names)]
+            lines.append("")
+            lines.append("Kwa kila kitu, jibu:")
+            lines.append("▶️ *imenunuliwa* — niongeze kwenye pantry")
+            lines.append("⏭️ *ruka* — toa kwenye orodha")
+            lines.append("📋 *beba* — acha kwenye orodha kwa wiki ijayo")
+            lines.append("Au haraka: _ruka 1,3 beba 2_")
+        else:
+            lines.append(f"❓ *{len(unmatched_names)} item(s) on your list not found on the receipt:*")
+            lines += [f"  {i + 1}. {n}" for i, n in enumerate(unmatched_names)]
+            lines.append("")
+            lines.append("For each, reply:")
+            lines.append("▶️ *bought* — add to pantry anyway")
+            lines.append("⏭️ *skip* — remove from list")
+            lines.append("📋 *carry* — keep on list for next shop")
+            lines.append("Or shorthand: _skip 1,3 carry 2_")
+        update_user(user_id, {"pending_receipt_unmatched": json.dumps(unmatched_names)})
+
+    # Extra receipt items not on list
+    if extra_items:
+        lines.append("")
+        if sw:
+            lines.append(f"🛍️ *Vitu {len(extra_items)} kwenye risiti, si kwenye orodha yako:*")
+            lines += [f"  {i + 1}. {n}" for i, n in enumerate(extra_items)]
+            lines.append("")
+            lines.append("Niziongeze kwenye pantry?\n"
+                         "✅ *zote* — ongeza zote\n"
+                         "🔢 Nambari: _1,3_ — ongeza zilizochaguliwa\n"
+                         "❌ *hapana* — ruka")
+        else:
+            lines.append(f"🛍️ *{len(extra_items)} extra item(s) on the receipt not on your list:*")
+            lines += [f"  {i + 1}. {n}" for i, n in enumerate(extra_items)]
+            lines.append("")
+            lines.append("Want to add any to your pantry?\n"
+                         "✅ *all* — add everything\n"
+                         "🔢 Numbers: _1,3_ — add selected ones\n"
+                         "❌ *no* — skip them all")
+        update_user(user_id, {"pending_receipt_extras": json.dumps(extra_items)})
+
+    if not unmatched_names and not extra_items:
+        if sw:
+            lines.append("🎉 Orodha yako yote imenunuliwa! Pantry imesasishwa.")
+        else:
+            lines.append("🎉 Your whole shopping list was on the receipt — pantry updated!")
+
+    return "\n".join(lines)
+
+
+def add_ingredients_by_name(user_id: str, ingredient_names: list[str]) -> None:
+    """Add ingredient name strings to the user's pantry (best-effort name match)."""
+    if not ingredient_names:
+        return
+    all_db = get_all_ingredient_names()
+    db_norm = {re.sub(r"[^a-z0-9]", "", n.lower()): n for n in all_db}
+
+    for raw in ingredient_names:
+        rnorm = re.sub(r"[^a-z0-9]", "", raw.lower())
+        matched = db_norm.get(rnorm)
+        if not matched:
+            for dnorm, dname in db_norm.items():
+                if rnorm in dnorm or dnorm in rnorm:
+                    matched = dname
+                    break
+        db_name = matched or raw
+
+        try:
+            existing = supabase.table("pantry_items").select("id").eq(
+                "user_id", user_id
+            ).ilike("ingredient_name", db_name).execute()
+            if existing.data:
+                supabase.table("pantry_items").update({
+                    "updated_at": "now()"
+                }).eq("id", existing.data[0]["id"]).execute()
+            else:
+                supabase.table("pantry_items").insert({
+                    "user_id": user_id,
+                    "ingredient_name": db_name,
+                    "quantity": 1,
+                    "unit": "unit",
+                    "expiry_days": 7,
+                }).execute()
+        except Exception as e:
+            log.error(f"add_ingredients_by_name failed for '{db_name}': {e}")
 
 
 # ── Menu helpers ───────────────────────────────────────────────────────────────
@@ -2772,17 +5198,27 @@ def whatsapp():
     return str(response)
 
 
-# ── M-Pesa STK Push ────────────────────────────────────────────────────────────
+# ── Premium upgrade & M-Pesa payments ──────────────────────────────────────────
+# One payment system: STK push (verified with Daraja's query API) + manual
+# paybill fallback (admin-approved). All payments live in the `payments` table.
 
-MPESA_ENV         = os.environ.get("MPESA_ENV", "sandbox")
+MPESA_ENV             = os.environ.get("MPESA_ENV", "sandbox")
 MPESA_CONSUMER_KEY    = os.environ.get("MPESA_CONSUMER_KEY", "")
 MPESA_CONSUMER_SECRET = os.environ.get("MPESA_CONSUMER_SECRET", "")
-MPESA_SHORTCODE   = os.environ.get("MPESA_SHORTCODE", "174379")
-MPESA_PASSKEY     = os.environ.get("MPESA_PASSKEY", "")
-MPESA_CALLBACK_URL = os.environ.get("MPESA_CALLBACK_URL", "")  # e.g. https://yourapp.up.railway.app/mpesa/callback
-PREMIUM_AMOUNT    = 299  # Ksh
+MPESA_SHORTCODE       = os.environ.get("MPESA_SHORTCODE", "174379")
+MPESA_PASSKEY         = os.environ.get("MPESA_PASSKEY", "")
+MPESA_CALLBACK_URL    = os.environ.get("MPESA_CALLBACK_URL", "")  # https://<app>/mpesa/callback
+MANUAL_PAYBILL        = os.environ.get("MANUAL_PAYBILL", "")      # shown for manual payments
+ADMIN_WHATSAPP        = os.environ.get("ADMIN_WHATSAPP", "").replace("whatsapp:", "").strip()
+PREMIUM_AMOUNT        = 299  # Ksh
+PREMIUM_DAYS          = 30
 
 MPESA_BASE = "https://sandbox.safaricom.co.ke" if MPESA_ENV == "sandbox" else "https://api.safaricom.co.ke"
+
+
+def _utcnow():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
 
 
 def mpesa_get_token() -> str | None:
@@ -2799,13 +5235,43 @@ def mpesa_get_token() -> str | None:
         return None
 
 
+def _mpesa_password() -> tuple[str, str]:
+    from datetime import datetime as _dt
+    timestamp = _dt.now().strftime("%Y%m%d%H%M%S")
+    password = base64.b64encode(
+        f"{MPESA_SHORTCODE}{MPESA_PASSKEY}{timestamp}".encode()
+    ).decode()
+    return password, timestamp
+
+
+def _create_payment(user_id: str, method: str, checkout_id: str = None,
+                    status: str = "pending", manual_code: str = None) -> str | None:
+    """Insert a payments row and return its id."""
+    now = _utcnow()
+    from datetime import timedelta
+    row = {
+        "user_id": user_id,
+        "amount": PREMIUM_AMOUNT,
+        "method": method,
+        "status": status,
+        "plan": "premium_monthly",
+        "period_start": now.isoformat(),
+        "period_end": (now + timedelta(days=PREMIUM_DAYS)).isoformat(),
+    }
+    if checkout_id:
+        row["mpesa_checkout_request_id"] = checkout_id
+    if manual_code:
+        row["manual_code"] = manual_code
+    try:
+        res = supabase.table("payments").insert(row).execute()
+        return res.data[0]["id"] if res.data else None
+    except Exception as e:
+        log.error(f"payments insert failed: {e}")
+        return None
+
+
 def mpesa_stk_push(phone: str, user_id: str, amount: int = PREMIUM_AMOUNT) -> dict:
-    """
-    Trigger STK push to the user's phone.
-    phone: whatsapp number like whatsapp:+254712345678  — we strip to 254...
-    Returns {"success": bool, "checkout_id": str, "error": str}
-    """
-    # Normalise phone: strip whatsapp: prefix, leading +, ensure starts with 254
+    """Send an STK push and record a pending payment. Returns {"success", "checkout_id"|"error"}."""
     raw = phone.replace("whatsapp:", "").replace("+", "").strip()
     if raw.startswith("0"):
         raw = "254" + raw[1:]
@@ -2816,13 +5282,7 @@ def mpesa_stk_push(phone: str, user_id: str, amount: int = PREMIUM_AMOUNT) -> di
     if not token:
         return {"success": False, "error": "Could not authenticate with M-Pesa"}
 
-    import base64 as _b64
-    from datetime import datetime as _dt
-    timestamp = _dt.now().strftime("%Y%m%d%H%M%S")
-    password = _b64.b64encode(
-        f"{MPESA_SHORTCODE}{MPESA_PASSKEY}{timestamp}".encode()
-    ).decode()
-
+    password, timestamp = _mpesa_password()
     payload = {
         "BusinessShortCode": MPESA_SHORTCODE,
         "Password": password,
@@ -2834,9 +5294,8 @@ def mpesa_stk_push(phone: str, user_id: str, amount: int = PREMIUM_AMOUNT) -> di
         "PhoneNumber": raw,
         "CallBackURL": MPESA_CALLBACK_URL,
         "AccountReference": f"TUNAPIKA-{user_id[:8].upper()}",
-        "TransactionDesc": f"Tunapika Premium {PREMIUM_PRICE}",
+        "TransactionDesc": "Tunapika Premium",
     }
-
     try:
         resp = requests.post(
             f"{MPESA_BASE}/mpesa/stkpush/v1/processrequest",
@@ -2846,21 +5305,12 @@ def mpesa_stk_push(phone: str, user_id: str, amount: int = PREMIUM_AMOUNT) -> di
         )
         data = resp.json()
         log.info(f"💳 STK push response: {data}")
-        if data.get("ResponseCode") == "0":
-            checkout_id = data.get("CheckoutRequestID", "")
-            # Store pending payment in DB so callback can find the user
-            try:
-                supabase.table("mpesa_payments").insert({
-                    "user_id": user_id,
-                    "checkout_request_id": checkout_id,
-                    "phone": raw,
-                    "amount": amount,
-                    "status": "pending",
-                }).execute()
-            except Exception as e:
-                log.warning(f"mpesa_payments insert failed: {e}")
+        if data.get("ResponseCode") == "0" and data.get("CheckoutRequestID"):
+            checkout_id = data["CheckoutRequestID"]
+            _create_payment(user_id, "mpesa", checkout_id=checkout_id)
             return {"success": True, "checkout_id": checkout_id}
-        return {"success": False, "error": data.get("errorMessage") or data.get("ResponseDescription", "Unknown error")}
+        return {"success": False,
+                "error": data.get("errorMessage") or data.get("ResponseDescription", "Unknown error")}
     except Exception as e:
         log.warning(f"STK push error: {e}")
         return {"success": False, "error": str(e)}
@@ -2869,21 +5319,13 @@ def mpesa_stk_push(phone: str, user_id: str, amount: int = PREMIUM_AMOUNT) -> di
 def mpesa_query_payment(checkout_id: str) -> bool:
     """
     Independently verify a payment with Daraja's STK query API.
-    Returns True only if Daraja confirms ResultCode == '0'.
-    This prevents fake/replayed callbacks from upgrading users.
+    True only if Daraja confirms ResultCode == 0 — stops fake callbacks upgrading users.
     """
     token = mpesa_get_token()
     if not token:
         log.warning("💳 STK query: could not get token — denying upgrade")
         return False
-
-    import base64 as _b64
-    from datetime import datetime as _dt
-    timestamp = _dt.now().strftime("%Y%m%d%H%M%S")
-    password = _b64.b64encode(
-        f"{MPESA_SHORTCODE}{MPESA_PASSKEY}{timestamp}".encode()
-    ).decode()
-
+    password, timestamp = _mpesa_password()
     payload = {
         "BusinessShortCode": MPESA_SHORTCODE,
         "Password": password,
@@ -2899,16 +5341,217 @@ def mpesa_query_payment(checkout_id: str) -> bool:
         )
         data = resp.json()
         log.info(f"💳 STK query response: {data}")
-        result = str(data.get("ResultCode", "-1"))
-        return result == "0"
+        return str(data.get("ResultCode", "-1")) == "0"
     except Exception as e:
         log.error(f"💳 STK query error: {e}")
         return False
 
 
+def activate_premium(payment_id: str, user_id: str, receipt: str = None) -> str | None:
+    """Mark a payment confirmed and grant/extend Premium. Returns the new expiry (ISO) or None."""
+    from datetime import datetime, timedelta
+    now = _utcnow()
+    base = now
+    try:
+        u = supabase.table("users").select("premium_expires_at, tier").eq("id", user_id).single().execute().data
+        cur = u.get("premium_expires_at")
+        if cur and u.get("tier") == "premium":
+            cur_dt = datetime.fromisoformat(str(cur).replace("Z", "+00:00"))
+            if cur_dt > now:
+                base = cur_dt  # renewing early keeps the days they already paid for
+    except Exception as e:
+        log.warning(f"activate_premium: expiry lookup failed: {e}")
+
+    expiry = base + timedelta(days=PREMIUM_DAYS)
+    upd = {"status": "confirmed", "confirmed_at": now.isoformat(),
+           "period_end": expiry.isoformat()}
+    if receipt:
+        upd["mpesa_receipt_number"] = receipt
+    try:
+        supabase.table("payments").update(upd).eq("id", payment_id).execute()
+        update_user(user_id, {"tier": "premium", "premium_expires_at": expiry.isoformat(),
+                              "pending_payment_id": None})
+    except Exception as e:
+        log.error(f"activate_premium failed: {e}")
+        return None
+    return expiry.isoformat()
+
+
+def _premium_welcome(user: dict, expiry_iso: str, receipt: str = "") -> str:
+    sw = user.get("language") == "sw"
+    name = (user.get("full_name") or "Friend").split()[0]
+    from datetime import datetime
+    exp = datetime.fromisoformat(expiry_iso.replace("Z", "+00:00")).strftime("%d %b %Y")
+    receipt_line = (f"✅ M-Pesa: *{receipt}*\n" if receipt else "")
+    if sw:
+        return (
+            f"🎉 *Hongera {name}! Uko Premium sasa!*\n\n"
+            f"{receipt_line}📅 Inaisha: *{exp}*\n\n"
+            "🛒 Orodha ya ununuzi ya karamu — *hosting shopping list*\n"
+            "📋 Ratiba ya kupika mapema — *cook ahead schedule*\n"
+            "🤖 Menyu ya karamu — *ninataka kupanga karamu*\n\n"
+            "_Tutakukumbusha siku 5 kabla ya kuisha._"
+        )
+    return (
+        f"🎉 *Welcome to Premium, {name}!*\n\n"
+        f"{receipt_line}📅 Expires: *{exp}*\n\n"
+        "🛒 Hosting shopping lists — *hosting shopping list*\n"
+        "📋 Cook-ahead schedules — *cook ahead schedule*\n"
+        "🤖 Party menus — *I'm hosting*\n\n"
+        "_We'll remind you 5 days before it ends._"
+    )
+
+
+def handle_upgrade_command(user: dict) -> str:
+    """'premium' / 'upgrade' / 'renew' — show the offer (or status if already premium)."""
+    sw = user.get("language") == "sw"
+    name = (user.get("full_name") or "Friend").split()[0]
+
+    if is_premium(user):
+        exp = str(user.get("premium_expires_at") or "")[:10]
+        if sw:
+            return (f"⭐ *{name}, tayari una Premium!*\nInaisha: *{exp}*\n\n"
+                    "Andika *lipa* kuongeza siku 30 zaidi.")
+        return (f"⭐ *{name}, you're already on Premium!*\nExpires: *{exp}*\n\n"
+                "Type *pay* to add another 30 days.")
+
+    if sw:
+        return (
+            f"🌟 *Tunapika Premium — Ksh {PREMIUM_AMOUNT}/mwezi*\n\n"
+            "✅ Mapendekezo ya mapishi bila kikomo\n"
+            "✅ Uchanganuzi wa picha bila kikomo\n"
+            "✅ Mazungumzo na mpishi bila kikomo\n"
+            "✅ Mpango wa wiki + muhtasari wa lishe\n"
+            "✅ Pantry ya familia\n"
+            "✅ Karamu: menyu ya AI, orodha ya ununuzi, ratiba ya kupika mapema\n\n"
+            "💳 Andika *lipa* — utapata ombi la M-Pesa kwenye simu yako.\n"
+            "_Au *lipa mwenyewe* ukipendelea kulipa kwa paybill._"
+        )
+    return (
+        f"🌟 *Tunapika Premium — Ksh {PREMIUM_AMOUNT}/month*\n\n"
+        "✅ Unlimited recipe suggestions\n"
+        "✅ Unlimited photo scanning\n"
+        "✅ Unlimited Chat with Chef\n"
+        "✅ Weekly meal plans + nutrition summaries\n"
+        "✅ Family shared pantry\n"
+        "✅ Hosting: AI party menus, scaled shopping lists, cook-ahead schedules\n\n"
+        "💳 Type *pay* — you'll get an M-Pesa prompt on your phone.\n"
+        "_Or *pay manually* if you'd rather use paybill._"
+    )
+
+
+def handle_pay_command(user: dict) -> str:
+    """'pay' — STK push, falling back to manual instructions if it can't be sent."""
+    sw = user.get("language") == "sw"
+    if not MPESA_CONSUMER_KEY or not MPESA_CALLBACK_URL:
+        return handle_pay_manual_command(user) if MANUAL_PAYBILL else (
+            "😕 Malipo ya M-Pesa hayajaandaliwa bado. Jaribu tena baadaye." if sw
+            else "😕 M-Pesa payments aren't set up yet. Please try again later.")
+
+    result = mpesa_stk_push(user.get("whatsapp_number", ""), user["id"], PREMIUM_AMOUNT)
+    if result["success"]:
+        if sw:
+            return (f"💳 Tunatuma ombi la Ksh {PREMIUM_AMOUNT}...\n\n"
+                    "Angalia simu yako 📱 — weka PIN yako ya M-Pesa kukamilisha.")
+        return (f"💳 Sending a Ksh {PREMIUM_AMOUNT} M-Pesa request...\n\n"
+                "Check your phone 📱 — enter your M-Pesa PIN to complete payment.")
+
+    log.warning(f"STK push failed for {user['id']}: {result.get('error')}")
+    if MANUAL_PAYBILL:
+        prefix = ("😕 Ombi la M-Pesa halikufanikiwa. Unaweza kulipa mwenyewe:\n\n" if sw
+                  else "😕 The M-Pesa request didn't go through. You can pay manually instead:\n\n")
+        return prefix + handle_pay_manual_command(user)
+    return ("😕 Ombi la M-Pesa halikufanikiwa. Hakikisha nambari yako ni sahihi na ujaribu tena." if sw
+            else "😕 M-Pesa request failed. Please check your number and try again.")
+
+
+def handle_pay_manual_command(user: dict) -> str:
+    """'pay manually' — paybill instructions; user replies with their M-Pesa code."""
+    sw = user.get("language") == "sw"
+    if not MANUAL_PAYBILL:
+        return ("😕 Malipo ya mwenyewe hayapatikani sasa. Andika *lipa* kupata ombi la M-Pesa." if sw
+                else "😕 Manual payment isn't available right now. Type *pay* for an M-Pesa prompt.")
+    update_user(user["id"], {"awaiting_payment_code": True})
+    if sw:
+        return (
+            "💳 *Lipa kwa M-Pesa (mwenyewe)*\n\n"
+            "M-Pesa → Lipa na M-Pesa → Paybill\n"
+            f"Business no: *{MANUAL_PAYBILL}*\n"
+            "Account no: *TUNAPIKA*\n"
+            f"Kiasi: *Ksh {PREMIUM_AMOUNT}*\n\n"
+            "Ukishalipa, tuma hapa nambari ya uthibitisho wa M-Pesa (mf. _QHX2K9ABC1_)."
+        )
+    return (
+        "💳 *Pay via M-Pesa (manual)*\n\n"
+        "M-Pesa → Lipa na M-Pesa → Paybill\n"
+        f"Business no: *{MANUAL_PAYBILL}*\n"
+        "Account no: *TUNAPIKA*\n"
+        f"Amount: *Ksh {PREMIUM_AMOUNT}*\n\n"
+        "Once paid, send your M-Pesa confirmation code here (e.g. _QHX2K9ABC1_)."
+    )
+
+
+def handle_manual_payment_code(user: dict, code: str) -> str:
+    """
+    User sent an M-Pesa code after paying manually. We can't verify it automatically,
+    so it goes to the admin for approval — it never upgrades anyone by itself.
+    """
+    sw = user.get("language") == "sw"
+    code = code.strip().upper()
+
+    try:
+        dup = supabase.table("payments").select("id").eq("manual_code", code).execute()
+        if dup.data:
+            return ("⚠️ Nambari hii tayari imetumwa. Ikiwa ni kosa, wasiliana na msaada." if sw
+                    else "⚠️ That code has already been submitted. If this is a mistake, contact support.")
+    except Exception as e:
+        log.warning(f"manual code dup check failed: {e}")
+
+    pay_id = _create_payment(user["id"], "manual", status="review", manual_code=code)
+    update_user(user["id"], {"awaiting_payment_code": False})
+    if not pay_id:
+        return ("😕 Hitilafu ya mfumo. Jaribu tena baadaye." if sw
+                else "😕 System error. Please try again shortly.")
+
+    if ADMIN_WHATSAPP:
+        send_whatsapp_notification(
+            ADMIN_WHATSAPP,
+            f"💳 Manual payment to review\nUser: {user.get('full_name', '?')} ({user.get('whatsapp_number', '?')})\n"
+            f"Code: {code}\nAmount: Ksh {PREMIUM_AMOUNT}\n\nReply *approve {code}* once you see it in M-Pesa."
+        )
+    if sw:
+        return (f"✅ Tumepokea nambari *{code}*.\n\nTunaikagua na kukupa Premium hivi karibuni — "
+                "utapata ujumbe hapa. 🙏")
+    return (f"✅ Got your code *{code}*.\n\nWe're checking it and will activate Premium shortly — "
+            "you'll get a message here. 🙏")
+
+
+def handle_admin_approve(code: str) -> str:
+    """Admin command: 'approve <code>' — confirm a manual payment and upgrade the user."""
+    code = code.strip().upper()
+    try:
+        res = supabase.table("payments").select("*").eq("manual_code", code).eq("status", "review").execute()
+    except Exception as e:
+        log.error(f"approve lookup failed: {e}")
+        return "Lookup failed — check logs."
+    if not res.data:
+        return f"No pending manual payment with code {code}."
+    pay = res.data[0]
+    expiry = activate_premium(pay["id"], pay["user_id"], receipt=code)
+    if not expiry:
+        return "Could not activate — check logs."
+    try:
+        u = supabase.table("users").select("*").eq("id", pay["user_id"]).single().execute().data
+        send_whatsapp_notification(u["whatsapp_number"], _premium_welcome(u, expiry, code))
+    except Exception as e:
+        log.warning(f"approve: user notify failed: {e}")
+    return f"✅ Approved {code} — Premium active until {expiry[:10]}."
+
+
 @app.route("/mpesa/callback", methods=["POST"])
+@app.route("/mpesa-callback", methods=["POST"])
 def mpesa_callback():
-    """Daraja calls this after user pays (or declines/times out)."""
+    """Daraja calls this after the user pays (or declines / times out)."""
     try:
         data = request.get_json(force=True) or {}
         log.info(f"💳 M-Pesa callback: {json.dumps(data)[:500]}")
@@ -2917,98 +5560,444 @@ def mpesa_callback():
         result_code = stk.get("ResultCode")
         checkout_id = stk.get("CheckoutRequestID", "")
 
-        # Find the pending payment
-        res = supabase.table("mpesa_payments").select("*").eq("checkout_request_id", checkout_id).execute()
+        # Only a still-pending payment can change state — replays/duplicates are ignored.
+        res = supabase.table("payments").select("*").eq(
+            "mpesa_checkout_request_id", checkout_id).eq("status", "pending").execute()
         if not res.data:
-            log.warning(f"💳 No payment record for checkout {checkout_id}")
+            log.warning(f"💳 No pending payment for checkout {checkout_id}")
             return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
         payment = res.data[0]
         user_id = payment["user_id"]
+        u_res = supabase.table("users").select("*").eq("id", user_id).execute()
+        u = u_res.data[0] if u_res.data else {}
+        sw = u.get("language") == "sw"
 
         if result_code == 0:
-            # Callback says success — independently verify with Daraja before upgrading
-            verified = mpesa_query_payment(checkout_id)
-            if not verified:
-                log.warning(f"💳 STK query did NOT confirm payment for {checkout_id} — not upgrading")
-                supabase.table("mpesa_payments").update({
-                    "status": "failed",
-                }).eq("checkout_request_id", checkout_id).execute()
-                user_res = supabase.table("users").select("whatsapp_number, language").eq("id", user_id).execute()
-                if user_res.data:
-                    u = user_res.data[0]
-                    lang = u.get("language", "en")
-                    msg = ("😕 Malipo hayakuthibitishwa. Tafadhali jaribu tena au wasiliana na msaada."
-                           if lang == "sw" else
-                           "😕 Payment could not be verified. Please try again or contact support.")
-                    send_message(u["whatsapp_number"], msg)
+            # Don't trust the callback body alone — ask Daraja directly.
+            if not mpesa_query_payment(checkout_id):
+                log.warning(f"💳 STK query did NOT confirm {checkout_id} — not upgrading")
+                supabase.table("payments").update({"status": "failed"}).eq("id", payment["id"]).execute()
+                if u.get("whatsapp_number"):
+                    send_whatsapp_notification(
+                        u["whatsapp_number"],
+                        "😕 Malipo hayakuthibitishwa. Tafadhali jaribu tena au wasiliana na msaada." if sw
+                        else "😕 Payment could not be verified. Please try again or contact support.")
                 return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
-            # Daraja confirmed payment ✅ — upgrade user
-            from datetime import datetime as _dt, timezone as _tz, timedelta as _td
-            expires = (_dt.now(_tz.utc) + _td(days=30)).isoformat()
-            update_user(user_id, {
-                "tier": "premium",
-                "premium_expires_at": expires,
-            })
-            supabase.table("mpesa_payments").update({
-                "status": "success",
-            }).eq("checkout_request_id", checkout_id).execute()
+            items = stk.get("CallbackMetadata", {}).get("Item", [])
+            receipt = str({i.get("Name"): i.get("Value") for i in items}.get("MpesaReceiptNumber", ""))
+            expiry = activate_premium(payment["id"], user_id, receipt=receipt or None)
             log.info(f"💳 ✅ Premium activated for user {user_id}")
-
-            # Send WhatsApp confirmation
-            user_res = supabase.table("users").select("whatsapp_number, full_name, language").eq("id", user_id).execute()
-            if user_res.data:
-                u = user_res.data[0]
-                lang = u.get("language", "en")
-                uname = u.get("full_name", "Friend")
-                if lang == "sw":
-                    msg = (
-                        f"🎉 *Umefanikiwa, {uname}!*\n\n"
-                        f"Malipo ya Ksh {PREMIUM_AMOUNT} yamepokelewa.\n"
-                        "Sasa una *Tunapika Premium* kwa mwezi mmoja! ⭐\n\n"
-                        "✅ Mapendekezo yasio na kikomo\n"
-                        "✅ Uchanganuzi wa picha\n"
-                        "✅ Mpango wa chakula wa wiki\n"
-                        "✅ Muhtasari wa lishe\n\n"
-                        "Andika *cook* tuanze! 🍳"
-                    )
-                else:
-                    msg = (
-                        f"🎉 *You're Premium, {uname}!*\n\n"
-                        f"Payment of Ksh {PREMIUM_AMOUNT} received.\n"
-                        "You now have *Tunapika Premium* for 30 days! ⭐\n\n"
-                        "✅ Unlimited recipe suggestions\n"
-                        "✅ Unlimited photo scanning\n"
-                        "✅ Weekly meal plans\n"
-                        "✅ Nutrition summaries\n\n"
-                        "Type *cook* and let's get cooking! 🍳"
-                    )
-                send_message(u["whatsapp_number"], msg)
+            if expiry and u.get("whatsapp_number"):
+                send_whatsapp_notification(u["whatsapp_number"], _premium_welcome(u, expiry, receipt))
         else:
-            # Payment failed or cancelled
-            supabase.table("mpesa_payments").update({
-                "status": "failed",
-            }).eq("checkout_request_id", checkout_id).execute()
-            log.info(f"💳 Payment failed/cancelled for user {user_id} — code {result_code}")
-
-            user_res = supabase.table("users").select("whatsapp_number, language").eq("id", user_id).execute()
-            if user_res.data:
-                u = user_res.data[0]
-                lang = u.get("language", "en")
-                if lang == "sw":
-                    msg = "😕 Malipo hayakukamilika. Andika *premium* kujaribu tena."
-                else:
-                    msg = "😕 Payment was not completed. Type *premium* to try again."
-                send_message(u["whatsapp_number"], msg)
-
+            supabase.table("payments").update({"status": "failed"}).eq("id", payment["id"]).execute()
+            log.info(f"💳 Payment failed/cancelled for {user_id} — code {result_code}")
+            if u.get("whatsapp_number"):
+                send_whatsapp_notification(
+                    u["whatsapp_number"],
+                    "😕 Malipo hayakukamilika. Andika *lipa* kujaribu tena." if sw
+                    else "😕 Payment wasn't completed. Type *pay* to try again.")
     except Exception as e:
         log.error(f"M-Pesa callback error: {e}")
 
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 
+def send_premium_expiry_reminders() -> None:
+    """Hourly: remind users 5 days before expiry; downgrade anyone whose Premium has lapsed."""
+    from datetime import datetime, timedelta
+    now = _utcnow()
+    try:
+        rows = supabase.table("users").select(
+            "id, whatsapp_number, full_name, language, premium_expires_at"
+        ).eq("tier", "premium").not_.is_("premium_expires_at", "null").execute().data or []
+    except Exception as e:
+        log.error(f"premium expiry query failed: {e}")
+        return
+
+    for u in rows:
+        try:
+            exp = datetime.fromisoformat(str(u["premium_expires_at"]).replace("Z", "+00:00"))
+        except Exception:
+            continue
+        sw = u.get("language") == "sw"
+        name = (u.get("full_name") or "Friend").split()[0]
+        phone = u.get("whatsapp_number")
+
+        if exp <= now:
+            update_user(u["id"], {"tier": "free", "premium_expires_at": None})
+            if phone:
+                send_whatsapp_notification(phone, (
+                    f"😔 *{name}, Premium yako imeisha.* Umerudi kwenye mpango wa bure.\n\nAndika *premium* kujiunga tena." if sw
+                    else f"😔 *{name}, your Premium has ended.* You're back on the free plan.\n\nType *premium* to rejoin."))
+        elif now + timedelta(days=5, minutes=-30) <= exp < now + timedelta(days=5, minutes=30):
+            if phone:
+                d = exp.strftime("%d %b %Y")
+                send_whatsapp_notification(phone, (
+                    f"⭐ *{name}, Premium yako inaisha {d}.*\n\nAndika *lipa* kuongeza siku 30." if sw
+                    else f"⭐ *{name}, your Premium expires on {d}.*\n\nType *pay* to add another 30 days."))
+
+
 # ── Health & debug ─────────────────────────────────────────────────────────────
+
+# ── Notification helpers ───────────────────────────────────────────────────────
+
+def send_whatsapp_notification(to_phone: str, body: str):
+    try:
+        from twilio.rest import Client as TwilioClient
+        client = TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+        client.messages.create(
+            from_=TWILIO_FROM,
+            to=f"whatsapp:{to_phone}" if not to_phone.startswith("whatsapp:") else to_phone,
+            body=body,
+        )
+        log.info(f"📲 Notification sent to {to_phone}")
+    except Exception as e:
+        log.error(f"📲 Notification failed for {to_phone}: {e}")
+
+
+def send_expiry_notifications():
+    try:
+        rows = supabase.rpc("get_expiry_notifications_due").execute()
+        for row in (rows.data or []):
+            phone = row["phone"]
+            lang = row.get("language", "en")
+            items = row.get("item_names", [])
+            days_list = row.get("days_until", [])
+            user_id = row["user_id"]
+            if not items:
+                continue
+            item_lines = []
+            for item, days in zip(items, days_list):
+                if days == 0:
+                    item_lines.append(f"• {item} — ⚠️ expires TODAY")
+                elif days == 1:
+                    item_lines.append(f"• {item} — expires tomorrow")
+                else:
+                    item_lines.append(f"• {item} — expires in {days} days")
+            item_str = "\n".join(item_lines)
+            # Quick recipe tip using expiring items
+            recipe_tip = ""
+            try:
+                u_res = supabase.table("users").select("*").eq("id", user_id).execute()
+                if u_res.data:
+                    u = u_res.data[0]
+                    pantry = get_household_pantry_names(u)
+                    suggestions = find_matching_recipes(pantry, u, max_missing=0)
+                    if suggestions:
+                        r = suggestions[0]
+                        recipe_tip = (
+                            f"\n\n🍳 *Quick idea:* {r['name']}\nReply *cook* for the full recipe!"
+                            if lang == "en" else
+                            f"\n\n🍳 *Wazo:* {r.get('name_sw') or r['name']}\nAndika *cook* kupata mapishi!")
+            except Exception:
+                pass
+            if lang == "sw":
+                body = f"⚠️ *Vitu vinavyoisha muda wake:*\n\n{item_str}{recipe_tip}\n\n_Andika *pantry* kuona vitu vyote._"
+            else:
+                body = f"⚠️ *Expiring soon in your pantry:*\n\n{item_str}{recipe_tip}\n\n_Type *pantry* to see everything._"
+            send_whatsapp_notification(phone, body)
+            supabase.table("user_notification_prefs").update(
+                {"last_sent_at": "now()"}
+            ).eq("user_id", user_id).eq("notif_type", "expiry").execute()
+    except Exception as e:
+        log.error(f"send_expiry_notifications error: {e}")
+
+
+def send_meal_plan_notifications():
+    try:
+        rows = supabase.rpc("get_meal_plan_notifications_due").execute()
+        for row in (rows.data or []):
+            phone, lang, user_id = row["phone"], row.get("language", "en"), row["user_id"]
+            u_res = supabase.table("users").select("*").eq("id", user_id).execute()
+            if not u_res.data:
+                continue
+            user = u_res.data[0]
+            if user.get("tier") != "premium":
+                continue
+            pantry = get_household_pantry_names(user)
+            plan = generate_meal_plan(user, pantry)
+            header = "📅 *Your weekly meal plan!*\n\n" if lang == "en" else "📅 *Mpango wako wa chakula!*\n\n"
+            footer = ("\n\nType *shopping list* to prep!" if lang == "en"
+                      else "\n\nAndika *orodha ya manunuzi* kupanga ununuzi!")
+            send_whatsapp_notification(phone, header + plan + footer)
+            supabase.table("user_notification_prefs").update(
+                {"last_sent_at": "now()"}
+            ).eq("user_id", user_id).eq("notif_type", "meal_plan").execute()
+    except Exception as e:
+        log.error(f"send_meal_plan_notifications error: {e}")
+
+
+def send_shopping_nudges():
+    try:
+        rows = supabase.rpc("get_shopping_nudge_due").execute()
+        for row in (rows.data or []):
+            phone, lang, user_id = row["phone"], row.get("language", "en"), row["user_id"]
+            u_res = supabase.table("users").select("tier").eq("id", user_id).execute()
+            if (u_res.data or [{}])[0].get("tier") != "premium":
+                continue
+            if lang == "sw":
+                body = "🛒 *Ni wakati wa kupanga manunuzi!*\n\nAndika *orodha ya manunuzi* au *pantry*."
+            else:
+                body = "🛒 *Time to plan your shopping!*\n\nType *shopping list* or *pantry* to check what you have."
+            send_whatsapp_notification(phone, body)
+            supabase.table("user_notification_prefs").update(
+                {"last_sent_at": "now()"}
+            ).eq("user_id", user_id).eq("notif_type", "shopping_nudge").execute()
+    except Exception as e:
+        log.error(f"send_shopping_nudges error: {e}")
+
+
+def handle_notification_settings(user: dict, msg: str) -> str:
+    user_id = user["id"]
+    lang = user.get("language", "en")
+    m = msg.strip().lower()
+    tier = user.get("tier", "free")
+    DOW_MAP = {
+        "sunday": 0, "sun": 0, "jumapili": 0,
+        "monday": 1, "mon": 1, "jumatatu": 1,
+        "tuesday": 2, "tue": 2, "jumanne": 2,
+        "wednesday": 3, "wed": 3, "jumatano": 3,
+        "thursday": 4, "thu": 4, "alhamisi": 4,
+        "friday": 5, "fri": 5, "ijumaa": 5,
+        "saturday": 6, "sat": 6, "jumamosi": 6,
+    }
+    DOW_NAMES = {0: "Sunday", 1: "Monday", 2: "Tuesday", 3: "Wednesday",
+                 4: "Thursday", 5: "Friday", 6: "Saturday"}
+
+    def upsert_pref(notif_type: str, **kwargs):
+        supabase.table("user_notification_prefs").upsert(
+            {"user_id": user_id, "notif_type": notif_type, **kwargs},
+            on_conflict="user_id,notif_type"
+        ).execute()
+
+    def parse_hour(text: str) -> int:
+        _h = re.search(r"(\d{1,2})(?::00)?\s*(am|pm)?", text)
+        if not _h:
+            return 8
+        h = int(_h.group(1))
+        if _h.group(2) == "pm" and h < 12:
+            h += 12
+        return h
+
+    # Expiry reminder — free feature
+    _exp = re.search(r"(?:expiry|expire|expiring|remind).*?(\d+)\s*day", m)
+    if _exp or re.search(r"expiry reminder|ukumbusho.*muda", m):
+        days = int(_exp.group(1)) if _exp else 2
+        upsert_pref("expiry", enabled=True, days_before_expiry=days)
+        return (f"✅ I'll remind you *{days} day(s) before* anything expires."
+                if lang == "en" else
+                f"✅ Nitakukumbusha siku *{days}* kabla kitu kuisha muda wake.")
+
+    if re.search(r"turn off expir|stop expir|disable expir|zima ukumbusho", m):
+        upsert_pref("expiry", enabled=False)
+        return ("✅ Expiry reminders turned off." if lang == "en" else "✅ Ukumbusho wa muda umezimwa.")
+
+    # Meal plan — premium
+    if re.search(r"meal plan|weekly plan|mpango wa chakula", m):
+        if tier != "premium":
+            return ("⭐ Scheduled meal plans are *Premium*. Type *upgrade* for Ksh 299/month."
+                    if lang == "en" else "⭐ Mpango wa chakula ni wa *Premium*. Andika *upgrade*.")
+        dow = next((d for w, d in DOW_MAP.items() if w in m), 0)
+        hour = parse_hour(m)
+        upsert_pref("meal_plan", enabled=True, day_of_week=dow, hour_of_day=hour)
+        return (f"✅ Weekly meal plan set for *{DOW_NAMES[dow]} at {hour}:00*."
+                if lang == "en" else f"✅ Mpango umewekwa kila *{DOW_NAMES[dow]} saa {hour}*.")
+
+    if re.search(r"turn off meal|stop meal|zima mpango", m):
+        upsert_pref("meal_plan", enabled=False)
+        return ("✅ Weekly meal plan notifications off." if lang == "en" else "✅ Arifa ya mpango imezimwa.")
+
+    # Shopping nudge — premium
+    if re.search(r"shopping remind|shopping nudge|shopping notify|ukumbusho.*ununuzi", m):
+        if tier != "premium":
+            return ("⭐ Shopping reminders are *Premium*. Type *upgrade*."
+                    if lang == "en" else "⭐ Ukumbusho wa ununuzi ni wa *Premium*. Andika *upgrade*.")
+        dow = next((d for w, d in DOW_MAP.items() if w in m), 5)
+        hour = parse_hour(m)
+        upsert_pref("shopping_nudge", enabled=True, day_of_week=dow, hour_of_day=hour)
+        return (f"✅ Shopping reminder set for *{DOW_NAMES[dow]} at {hour}:00*."
+                if lang == "en" else f"✅ Ukumbusho wa ununuzi: kila *{DOW_NAMES[dow]} saa {hour}*.")
+
+    if re.search(r"turn off shopping|stop shopping|zima ununuzi", m):
+        upsert_pref("shopping_nudge", enabled=False)
+        return ("✅ Shopping reminders off." if lang == "en" else "✅ Ukumbusho wa ununuzi umezimwa.")
+
+    # Show current settings
+    try:
+        prefs = supabase.table("user_notification_prefs").select("*").eq("user_id", user_id).execute()
+        pref_map = {p["notif_type"]: p for p in (prefs.data or [])}
+    except Exception:
+        pref_map = {}
+
+    exp = pref_map.get("expiry", {})
+    exp_st = f"✅ {exp.get('days_before_expiry', 2)} days before" if exp.get("enabled") else "❌ Off"
+    lines = ["🔔 *Your Notifications*\n",
+             f"*Expiry reminders:* {exp_st}",
+             "  → _expiry reminder 2 days_\n"]
+    if tier == "premium":
+        mp = pref_map.get("meal_plan", {})
+        mp_st = (f"✅ {DOW_NAMES.get(mp.get('day_of_week', 0))} {mp.get('hour_of_day', 8)}:00"
+                 if mp.get("enabled") else "❌ Off")
+        sh = pref_map.get("shopping_nudge", {})
+        sh_st = (f"✅ {DOW_NAMES.get(sh.get('day_of_week', 5))} {sh.get('hour_of_day', 18)}:00"
+                 if sh.get("enabled") else "❌ Off")
+        lines += [f"*Weekly meal plan:* {mp_st}",
+                  "  → _meal plan Sunday 8am_\n",
+                  f"*Shopping reminder:* {sh_st}",
+                  "  → _shopping reminder Friday 6pm_"]
+    else:
+        lines += ["*Weekly meal plan:* ⭐ Premium only",
+                  "*Shopping reminder:* ⭐ Premium only",
+                  "\n_Type *upgrade* for Ksh 299/month_"]
+    return "\n".join(lines)
+
+
+def send_daily_cook_notifications():
+    """Send morning breakfast nudge (6am EAT) and evening dinner nudge to daily cooks."""
+    from datetime import datetime, timezone
+    now_utc = datetime.now(timezone.utc)
+    eat_hour = (now_utc.hour + 3) % 24
+
+    try:
+        res = supabase.table("users").select(
+            "id, whatsapp_number, full_name, language, cooking_style, "
+            "planned_meals, dinner_nudge_hour, breakfast_nudge_enabled"
+        ).eq("cooking_style", "daily").eq("onboarding_complete", True).execute()
+
+        for u in (res.data or []):
+            phone = u.get("whatsapp_number")
+            if not phone:
+                continue
+            name = u.get("full_name", "Friend")
+            lang = u.get("language", "en")
+            planned = u.get("planned_meals") or ["dinner"]
+            dinner_hour = u.get("dinner_nudge_hour") or 17
+
+            # Morning breakfast nudge at 6am EAT
+            if eat_hour == 6 and u.get("breakfast_nudge_enabled") and "breakfast" in planned:
+                if lang == "sw":
+                    body = (f"🌅 Habari za asubuhi, *{name}*!\n\n"
+                            "Unataka nini kwa kiamsha kinywa leo? 🍳\n\n"
+                            "1️⃣ Nyepesi (uji, matunda)\n"
+                            "2️⃣ Nzito (mayai, mkate, sausage)\n"
+                            "3️⃣ Ya haraka (chini ya dakika 15)\n"
+                            "4️⃣ Shangaza mimi!")
+                else:
+                    body = (f"🌅 Good morning, *{name}*!\n\n"
+                            "What are you in the mood for breakfast today? 🍳\n\n"
+                            "1️⃣ Light (porridge, fruit)\n"
+                            "2️⃣ Hearty (eggs, bread, sausage)\n"
+                            "3️⃣ Quick (under 15 min)\n"
+                            "4️⃣ Surprise me!")
+                send_whatsapp_notification(phone, body)
+                supabase.table("users").update({
+                    "awaiting_mood_response": True, "mood_meal_type": "breakfast"
+                }).eq("id", u["id"]).execute()
+
+            # Evening dinner nudge at user-set hour
+            if eat_hour == dinner_hour and "dinner" in planned:
+                if lang == "sw":
+                    body = (f"🌙 Habari za jioni, *{name}*!\n\n"
+                            "Unataka nini kwa chakula cha jioni leo? 🍽️\n\n"
+                            "1️⃣ Nyepesi\n"
+                            "2️⃣ Nzito (mchuzi, ugali)\n"
+                            "3️⃣ Ya haraka\n"
+                            "4️⃣ Tofauti kidogo\n"
+                            "5️⃣ Shangaza mimi!")
+                else:
+                    body = (f"🌙 Hey *{name}*! Dinner time soon 🍽️\n\n"
+                            "What are you in the mood for tonight?\n\n"
+                            "1️⃣ Light\n"
+                            "2️⃣ Hearty (stew, ugali)\n"
+                            "3️⃣ Quick\n"
+                            "4️⃣ Something different\n"
+                            "5️⃣ Surprise me!")
+                send_whatsapp_notification(phone, body)
+                supabase.table("users").update({
+                    "awaiting_mood_response": True, "mood_meal_type": "dinner"
+                }).eq("id", u["id"]).execute()
+
+    except Exception as e:
+        log.error(f"send_daily_cook_notifications error: {e}")
+
+
+def send_menu_plan_dinner_nudges():
+    """Send 5pm nudge to menu planners: tonight's dinner from their meal plan."""
+    from datetime import datetime, timezone, date
+    now_utc = datetime.now(timezone.utc)
+    eat_hour = (now_utc.hour + 3) % 24
+    today_dow = date.today().weekday()  # 0=Monday
+
+    try:
+        res = supabase.table("users").select(
+            "id, whatsapp_number, full_name, language, dinner_nudge_hour"
+        ).eq("cooking_style", "menu").eq("onboarding_complete", True).execute()
+
+        for u in (res.data or []):
+            phone = u.get("whatsapp_number")
+            if not phone:
+                continue
+            dinner_hour = u.get("dinner_nudge_hour") or 17
+            if eat_hour != dinner_hour:
+                continue
+            name = u.get("full_name", "Friend")
+            lang = u.get("language", "en")
+
+            # Look up tonight's dinner from their active meal plan
+            plan = get_active_meal_plan(u["id"])
+            tonight = None
+            if plan:
+                for item in plan.get("items", []):
+                    if item["day_of_week"] == today_dow and item["meal_type"] == "dinner":
+                        tonight = item["recipe_name"]
+                        break
+
+            if tonight:
+                if lang == "sw":
+                    body = (f"🌙 Habari za jioni, *{name}*!\n\n"
+                            f"Chakula cha jioni leo kulingana na ratiba yako:\n"
+                            f"*{tonight}* 🍽️\n\n"
+                            "Una vitu vyote unavyohitaji? Jibu *ndiyo* au niambie unakosa nini.")
+                else:
+                    body = (f"🌙 Hey *{name}*! According to your menu, tonight's dinner is:\n\n"
+                            f"*{tonight}* 🍽️\n\n"
+                            "Do you have everything you need? Reply *yes* or tell me what you're missing.")
+                send_whatsapp_notification(phone, body)
+            else:
+                # No plan for today — prompt them to decide on the spot
+                if lang == "sw":
+                    body = (f"🌙 Habari za jioni, *{name}*! "
+                            "Jioni hii hujapanga chakula. Unataka nini leo? 🍽️")
+                else:
+                    body = (f"🌙 Hey *{name}*! No dinner on your menu for tonight. "
+                            "What are you in the mood for? 🍽️")
+                send_whatsapp_notification(phone, body)
+                supabase.table("users").update({
+                    "awaiting_mood_response": True, "mood_meal_type": "dinner"
+                }).eq("id", u["id"]).execute()
+
+    except Exception as e:
+        log.error(f"send_menu_plan_dinner_nudges error: {e}")
+
+
+# ── /notify endpoint (called hourly by Railway cron) ──────────────────────────
+@app.route("/notify", methods=["POST"])
+def notify():
+    secret = request.headers.get("X-Notify-Secret", "")
+    expected = os.environ.get("NOTIFY_SECRET", "")
+    if expected and secret != expected:
+        return {"error": "unauthorized"}, 401
+    send_expiry_notifications()
+    send_meal_plan_notifications()
+    send_shopping_nudges()
+    send_daily_cook_notifications()
+    send_menu_plan_dinner_nudges()
+    send_premium_expiry_reminders()
+    return {"status": "ok"}
+
 
 @app.route("/health")
 def health():
